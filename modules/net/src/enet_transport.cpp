@@ -148,15 +148,21 @@ private:
     std::vector<LinkId> m_broken;                   ///< failed to send: reported at the next poll
 };
 
+/// The address a socket for `reach` binds to, on `port` (0: any free one).
+ENetAddress bind_address(Reach reach, std::uint16_t port) noexcept {
+    ENetAddress address{};
+    address.host = reach == Reach::ThisComputer ? ENET_HOST_TO_NET_32(0x7F000001U) : ENET_HOST_ANY;
+    address.port = port;
+    return address;
+}
+
 }  // namespace
 
-core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers) {
+core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers, Reach reach) {
     if (!EnetLibrary::acquire()) {
         return core::make_error(core::ErrorCode::PlatformError, "ENet could not be initialised");
     }
-    ENetAddress address{};
-    address.host = ENET_HOST_ANY;
-    address.port = port;
+    const ENetAddress address = bind_address(reach, port);
     ENetHost* host = enet_host_create(&address, max_computers, kChannels, 0, 0);
     if (host == nullptr) {
         EnetLibrary::release();
@@ -169,7 +175,7 @@ core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::si
     return std::unique_ptr<Transport>(std::make_unique<EnetTransport>(host, false));
 }
 
-core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port) {
+core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port, Reach reach) {
     if (!EnetLibrary::acquire()) {
         return core::make_error(core::ErrorCode::PlatformError, "ENet could not be initialised");
     }
@@ -179,7 +185,9 @@ core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address
         return core::make_error(core::ErrorCode::NotFound, "unknown host: " + address);
     }
     to.port = port;
-    ENetHost* host = enet_host_create(nullptr, 1, kChannels, 0, 0);
+    // Network: no bind, the system picks the address when the first packet goes out.
+    const ENetAddress local = bind_address(reach, 0);
+    ENetHost* host = enet_host_create(reach == Reach::ThisComputer ? &local : nullptr, 1, kChannels, 0, 0);
     if (host == nullptr) {
         EnetLibrary::release();
         return core::make_error(core::ErrorCode::PlatformError, "cannot open a UDP socket");

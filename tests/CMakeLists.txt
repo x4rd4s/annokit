@@ -5,6 +5,7 @@ add_executable(annokit_tests
     unit/test_bink.cpp
     unit/test_core.cpp
     unit/test_data_file_write.cpp
+    unit/test_enet.cpp
     unit/test_loopback.cpp
     unit/test_random.cpp
     unit/test_resource_archive.cpp
