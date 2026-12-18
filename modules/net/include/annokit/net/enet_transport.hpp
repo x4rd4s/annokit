@@ -14,10 +14,16 @@
 
 namespace annokit::net {
 
-/// The host's end: listens on `port` (all addresses) for up to `max_computers` computers.
-[[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers = 32);
+/// Who can reach a socket: every network of this computer, or only this computer (127.0.0.1).
+/// Tests use ThisComputer: it is never reachable from outside, so no firewall asks about it.
+enum class Reach : std::uint8_t { Network, ThisComputer };
+
+/// The host's end: listens on `port` for up to `max_computers` computers.
+[[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers = 32,
+                                                                   Reach reach = Reach::Network);
 /// A computer's end: connects to the host at `address` (name or IPv4 address). The connection is
 /// there with the Connected event, or failed with Disconnected.
-[[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port);
+[[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port,
+                                                                    Reach reach = Reach::Network);
 
 }  // namespace annokit::net
