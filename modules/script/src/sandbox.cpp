@@ -2,6 +2,7 @@
 #include "annokit/script/sandbox.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -23,6 +24,15 @@ namespace annokit::script {
 // inside a try block that ends before an error is raised.
 
 struct Sandbox::State {
+    /// A table's key of the kinds that have an order (push_sorted_keys).
+    struct Key {
+        enum class Kind : std::uint8_t { False, True, Integer, Float, String };
+        Kind kind = Kind::False;
+        lua_Integer integer = 0;
+        lua_Number number = 0;
+        std::string_view text;  ///< Lua's own bytes: the table on Lua's stack keeps them
+    };
+
     Limits limits;
     lua_State* lua = nullptr;
     std::size_t used = 0;        ///< bytes allocated for the state
@@ -36,6 +46,7 @@ struct Sandbox::State {
     Value host_result;
     std::string host_error;
     std::string saved;
+    std::vector<Key> keys;
 
     State() = default;
     State(const State&) = delete;
@@ -50,10 +61,9 @@ struct Sandbox::State {
 namespace {
 
 using State = Sandbox::State;
+using Key = State::Key;
 
 constexpr int kMaxArguments = 200;
-/// Where open_libraries() keeps table.sort, which a script cannot replace there (save_table).
-constexpr const char* kSortKey = "annokit.sort";
 
 State& state_of(lua_State* lua) {
     void* data = nullptr;
@@ -283,6 +293,191 @@ int safe_setmetatable(lua_State* lua) {
     return 1;
 }
 
+bool savable_key(lua_State* lua, int index) {
+    const int type = lua_type(lua, index);
+    return type == LUA_TBOOLEAN || type == LUA_TNUMBER || type == LUA_TSTRING;
+}
+
+bool savable_value(lua_State* lua, int index, int depth) {
+    return savable_key(lua, index) || (lua_type(lua, index) == LUA_TTABLE && depth < Sandbox::kMaxSavedDepth);
+}
+
+/// `a` < `b`, exactly: a float key is never a whole number within lua_Integer (Lua makes those integers).
+bool integer_less(lua_Integer a, lua_Number b) {
+    constexpr lua_Number kEnd = 0x1p63;
+    return b >= kEnd || (b >= -kEnd && a <= static_cast<lua_Integer>(std::floor(b)));
+}
+
+// Booleans (false first), then numbers by value, then strings by their bytes.
+bool key_less(const Key& a, const Key& b) {
+    using Kind = Key::Kind;
+    const auto rank = [](Kind kind) { return kind == Kind::Float ? Kind::Integer : kind; };
+    if (rank(a.kind) != rank(b.kind)) {
+        return a.kind < b.kind;
+    }
+    if (a.kind == Kind::String) {
+        const int order = std::memcmp(a.text.data(), b.text.data(), std::min(a.text.size(), b.text.size()));
+        return order < 0 || (order == 0 && a.text.size() < b.text.size());
+    }
+    if (a.kind == Kind::Integer) {
+        return b.kind == Kind::Integer ? a.integer < b.integer : integer_less(a.integer, b.number);
+    }
+    if (a.kind == Kind::Float) {
+        return b.kind == Kind::Float ? a.number < b.number : !integer_less(b.integer, a.number);
+    }
+    return false;
+}
+
+/// Reads the keys of the table at `index` into state.keys, sorted. Of all of them (`depth` < 0) one
+/// without an order is an error; for save_table() what cannot be saved at `depth` is left out.
+void sort_keys(lua_State* lua, State& state, int index, int depth) {
+    state.keys.clear();
+    lua_pushnil(lua);
+    while (lua_next(lua, index) != 0) {
+        const bool ordered = savable_key(lua, -2);
+        if (depth < 0 && !ordered) {
+            luaL_error(lua,
+                       "pairs and next: a %s as a key has no order that is the same on every computer; use numbers "
+                       "or strings as keys, or a list",
+                       luaL_typename(lua, -2));
+        }
+        if (ordered && (depth < 0 || savable_value(lua, -1, depth))) {
+            Key key;
+            switch (lua_type(lua, -2)) {
+                case LUA_TBOOLEAN:
+                    key.kind = lua_toboolean(lua, -2) != 0 ? Key::Kind::True : Key::Kind::False;
+                    break;
+                case LUA_TNUMBER:
+                    if (lua_isinteger(lua, -2) != 0) {
+                        key.kind = Key::Kind::Integer;
+                        key.integer = lua_tointeger(lua, -2);
+                    } else {
+                        key.kind = Key::Kind::Float;
+                        key.number = lua_tonumber(lua, -2);
+                    }
+                    break;
+                default: {
+                    std::size_t length = 0;
+                    const char* text = lua_tolstring(lua, -2, &length);
+                    key.kind = Key::Kind::String;
+                    key.text = {text, length};
+                    break;
+                }
+            }
+            bool added = false;
+            try {
+                state.keys.push_back(key);
+                added = true;
+            } catch (...) {  // NOLINT(bugprone-empty-catch): reported below, outside the catch block
+            }
+            if (!added) {
+                luaL_error(lua, "not enough memory");
+            }
+        }
+        lua_pop(lua, 1);
+    }
+    std::sort(state.keys.begin(), state.keys.end(), key_less);
+}
+
+void push_key(lua_State* lua, const Key& key) {
+    switch (key.kind) {
+        case Key::Kind::False:
+        case Key::Kind::True:
+            lua_pushboolean(lua, static_cast<int>(key.kind == Key::Kind::True));
+            return;
+        case Key::Kind::Integer:
+            lua_pushinteger(lua, key.integer);
+            return;
+        case Key::Kind::Float:
+            lua_pushnumber(lua, key.number);
+            return;
+        case Key::Kind::String:
+            lua_pushlstring(lua, key.text.data(), key.text.size());
+            return;
+    }
+}
+
+/// Pushes a list of the keys of the table at `index` in their fixed order (sort_keys) and returns
+/// how many. That order is the same on every computer and does not depend on how the table was
+/// filled, as Lua's own does: a script's tables read from a savegame were filled in another way.
+lua_Integer push_sorted_keys(lua_State* lua, int index, int depth = -1) {
+    State& state = state_of(lua);
+    sort_keys(lua, state, index, depth);
+    const std::size_t count = state.keys.size();
+    lua_createtable(lua, static_cast<int>(std::min<std::size_t>(count, std::numeric_limits<int>::max())), 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        push_key(lua, state.keys[i]);
+        lua_rawseti(lua, -2, static_cast<lua_Integer>(i) + 1);
+    }
+    return static_cast<lua_Integer>(count);
+}
+
+// The iterator of safe_pairs: upvalues are the list of keys and how far it is.
+int next_sorted(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    for (lua_Integer at = lua_tointeger(lua, lua_upvalueindex(2)) + 1;; ++at) {
+        if (lua_rawgeti(lua, lua_upvalueindex(1), at) == LUA_TNIL) {
+            return 1;
+        }
+        lua_pushvalue(lua, -1);
+        if (lua_rawget(lua, 1) != LUA_TNIL) {
+            lua_pushinteger(lua, at);
+            lua_replace(lua, lua_upvalueindex(2));
+            return 2;
+        }
+        lua_pop(lua, 2);  // removed since the loop began
+    }
+}
+
+// pairs() in the fixed order of push_sorted_keys().
+int safe_pairs(lua_State* lua) {
+    luaL_checkany(lua, 1);
+    if (luaL_getmetafield(lua, 1, "__pairs") != LUA_TNIL) {
+        lua_pushvalue(lua, 1);
+        lua_call(lua, 1, 3);
+        return 3;
+    }
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    // The work here counts as the script's, an instruction a key.
+    state_of(lua).executed += static_cast<std::uint64_t>(push_sorted_keys(lua, 1));
+    lua_pushinteger(lua, 0);
+    lua_pushcclosure(lua, next_sorted, 2);
+    lua_pushvalue(lua, 1);
+    lua_pushnil(lua);
+    return 3;
+}
+
+// next() in the same order. It looks at the whole table each time: pairs() is the way to go through one.
+int safe_next(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    lua_settop(lua, 2);
+    State& state = state_of(lua);
+    sort_keys(lua, state, 1, -1);
+    state.executed += state.keys.size();
+    if (!lua_isnil(lua, 2)) {
+        for (std::size_t i = 0; i < state.keys.size(); ++i) {
+            push_key(lua, state.keys[i]);
+            const bool here = lua_rawequal(lua, -1, 2) != 0;
+            lua_pop(lua, 1);
+            if (here) {
+                state.keys.erase(state.keys.begin(), state.keys.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+                break;
+            }
+            if (i + 1 == state.keys.size()) {
+                return luaL_error(lua, "next: the table has no such key");
+            }
+        }
+    }
+    if (state.keys.empty()) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    push_key(lua, state.keys.front());
+    lua_pushvalue(lua, -1);
+    lua_rawget(lua, 1);
+    return 2;
+}
+
 void remove_fields(lua_State* lua, std::initializer_list<const char*> names) {
     for (const char* name : names) {
         lua_pushnil(lua);
@@ -317,11 +512,10 @@ int open_libraries(lua_State* lua) {
     lua_pushcfunction(lua, safe_tostring);
     lua_setfield(lua, -2, "tostring");
     wrap_field(lua, "setmetatable", safe_setmetatable);
-
-    lua_getfield(lua, -1, LUA_TABLIBNAME);
-    lua_getfield(lua, -1, "sort");
-    lua_setfield(lua, LUA_REGISTRYINDEX, kSortKey);
-    lua_pop(lua, 1);
+    lua_pushcfunction(lua, safe_pairs);
+    lua_setfield(lua, -2, "pairs");
+    lua_pushcfunction(lua, safe_next);
+    lua_setfield(lua, -2, "next");
 
     lua_getfield(lua, -1, LUA_STRLIBNAME);
     remove_fields(lua, {"dump"});
@@ -614,43 +808,6 @@ void append_u64(lua_State* lua, State& state, std::uint64_t value) {
     append_u32(lua, state, static_cast<std::uint32_t>(value >> 32U));
 }
 
-bool savable_key(lua_State* lua, int index) {
-    const int type = lua_type(lua, index);
-    return type == LUA_TBOOLEAN || type == LUA_TNUMBER || type == LUA_TSTRING;
-}
-
-bool savable_value(lua_State* lua, int index, int depth) {
-    return savable_key(lua, index) || (lua_type(lua, index) == LUA_TTABLE && depth < Sandbox::kMaxSavedDepth);
-}
-
-// Booleans (false first), then numbers by value, then strings by their bytes: the same order on every
-// computer, unlike the order of pairs() or strcoll().
-int key_less(lua_State* lua) {
-    const auto rank = [lua](int index) {
-        const int type = lua_type(lua, index);
-        return type == LUA_TBOOLEAN ? 0 : type == LUA_TNUMBER ? 1 : 2;
-    };
-    const int a = rank(1);
-    const int b = rank(2);
-    bool less = a < b;
-    if (a == b) {
-        if (a == 0) {
-            less = lua_toboolean(lua, 1) == 0 && lua_toboolean(lua, 2) != 0;
-        } else if (a == 1) {
-            less = lua_compare(lua, 1, 2, LUA_OPLT) != 0;
-        } else {
-            std::size_t la = 0;
-            std::size_t lb = 0;
-            const char* sa = lua_tolstring(lua, 1, &la);
-            const char* sb = lua_tolstring(lua, 2, &lb);
-            const int order = std::memcmp(sa, sb, std::min(la, lb));
-            less = order < 0 || (order == 0 && la < lb);
-        }
-    }
-    lua_pushboolean(lua, static_cast<int>(less));
-    return 1;
-}
-
 void write_value(lua_State* lua, State& state, int index, int depth) {
     index = lua_absindex(lua, index);
     switch (lua_type(lua, index)) {
@@ -662,7 +819,10 @@ void write_value(lua_State* lua, State& state, int index, int depth) {
                 append_u8(lua, state, kInteger);
                 append_u64(lua, state, static_cast<std::uint64_t>(lua_tointeger(lua, index)));
             } else {
-                const double number = lua_tonumber(lua, index);
+                double number = lua_tonumber(lua, index);
+                if (std::isnan(number)) {
+                    number = std::numeric_limits<double>::quiet_NaN();  // its sign differs between processors
+                }
                 std::uint64_t bits = 0;
                 std::memcpy(&bits, &number, sizeof(bits));
                 append_u8(lua, state, kFloat);
@@ -685,25 +845,10 @@ void write_value(lua_State* lua, State& state, int index, int depth) {
     }
     // A table: its keys that can be saved, sorted, then each with its value.
     luaL_checkstack(lua, 8, "the script's state is nested too deep");
-    lua_newtable(lua);
+    const lua_Integer count = push_sorted_keys(lua, index, depth + 1);
     const int keys = lua_gettop(lua);
-    lua_Integer count = 0;
-    lua_pushnil(lua);
-    while (lua_next(lua, index) != 0) {
-        if (savable_key(lua, -2) && savable_value(lua, -1, depth + 1)) {
-            lua_pushvalue(lua, -2);
-            lua_rawseti(lua, keys, ++count);
-        }
-        lua_pop(lua, 1);
-    }
     if (count > 0xFFFF'FFFF) {
         luaL_error(lua, "a table of the script's state is too large to save");
-    }
-    if (count > 1) {
-        lua_getfield(lua, LUA_REGISTRYINDEX, kSortKey);
-        lua_pushvalue(lua, keys);
-        lua_pushcfunction(lua, key_less);
-        lua_call(lua, 2, 0);
     }
     append_u8(lua, state, kTable);
     append_u32(lua, state, static_cast<std::uint32_t>(count));
@@ -987,6 +1132,10 @@ core::Result<Value> Sandbox::call(std::string_view name, std::span<const Value> 
     }
     lua_pop(lua, 1);
     return result;
+}
+
+void Sandbox::limit_instructions(std::uint64_t most) noexcept {
+    m_state->limits.instructions = most;
 }
 
 std::size_t Sandbox::memory_used() const noexcept {
