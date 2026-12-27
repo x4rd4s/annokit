@@ -90,6 +90,49 @@ TEST_CASE("core: PNG written and read back") {
     CHECK(!core::decode_png(std::span(png).first(20)).ok());
 }
 
+TEST_CASE("core: a PNG written row by row is the same image, and one given up leaves no file") {
+    constexpr std::uint32_t kWidth = 300;
+    constexpr std::uint32_t kHeight = 400;
+    std::vector<std::uint8_t> rgba(std::size_t{kWidth} * kHeight * 4);
+    std::uint32_t noise = 1;
+    for (auto& byte : rgba) {  // hardly packs: many chunks
+        noise = noise * 1664525U + 1013904223U;
+        byte = static_cast<std::uint8_t>(noise >> 24);
+    }
+    const auto path = std::filesystem::temp_directory_path() / "annokit_test_rows.png";
+    const std::span<const std::uint8_t> all(rgba);
+    const std::size_t row = std::size_t{kWidth} * 4;
+    auto file = core::PngFile::create(path, kWidth, kHeight);
+    if (!core::has_zlib()) {
+        CHECK(!file.ok());
+        return;
+    }
+    REQUIRE(file.ok());
+    REQUIRE(file->add_rows(all.first(row)).ok());
+    REQUIRE(file->add_rows(all.subspan(row, 350 * row)).ok());
+    CHECK(!file->finish().ok());  // rows are missing
+    CHECK(!file->add_rows(all).ok());
+    CHECK(!file->add_rows(all.first(5)).ok());
+    REQUIRE(file->add_rows(all.subspan(351 * row)).ok());
+    REQUIRE(file->finish().ok());
+    const auto bytes = core::read_file(path);
+    REQUIRE(bytes.ok());
+    const auto image = core::decode_png(*bytes);
+    REQUIRE(image.ok());
+    CHECK(image->width == kWidth);
+    CHECK(image->rgba == rgba);
+
+    REQUIRE(core::write_png_rgba(path, kWidth, kHeight, rgba).ok());
+    CHECK(core::read_file(path).value() == *bytes);
+    {
+        auto given_up = core::PngFile::create(path, kWidth, kHeight);
+        REQUIRE(given_up.ok());
+        REQUIRE(given_up->add_rows(all.first(row)).ok());
+    }
+    CHECK(!std::filesystem::exists(path));
+    CHECK(!core::PngFile::create(path / "no" / "folder.png", 1, 1).ok());
+}
+
 TEST_CASE("core: zlib round trip, or Unsupported without zlib") {
     std::vector<std::uint8_t> data(10'000);
     for (std::size_t i = 0; i < data.size(); ++i) {
