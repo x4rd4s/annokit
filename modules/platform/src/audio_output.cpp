@@ -2,7 +2,6 @@
 #include "annokit/platform/audio_output.hpp"
 
 #include <SDL3/SDL.h>
-
 #include <limits>
 
 #include "annokit/platform/window.hpp"
