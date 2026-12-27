@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "annokit/net/enet_transport.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <enet/enet.h>
+#include <iterator>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,17 +32,38 @@ constexpr std::size_t kChannels = 1;
 /// windows.h, whose macros near and far break other headers.)
 constexpr std::size_t kMaxPacket = kMaxPacketBytes;
 /// Connections from one address at most (ENet's default is 4095): a few computers behind one router.
-constexpr std::size_t kDuplicatePeers = 4;
+constexpr std::size_t kDuplicatePeers = 8;
 constexpr enet_uint32 kTimeoutMinMs = 5000;
 constexpr enet_uint32 kTimeoutMaxMs = 15000;
 
+/// So much of a link's messages is with ENet at a time; the rest waits here as it is, rather than as
+/// one of ENet's commands for each thousand bytes.
+constexpr std::size_t kInFlight = std::size_t{2} << 20;
+/// More than this waits for poll(): the socket is left alone until then.
+constexpr std::size_t kMaxInbox = std::size_t{16} << 20;
+/// ENet sends again and notices broken links at least this often.
+constexpr enet_uint32 kPumpMs = 10;
+/// Sent and not acknowledged yet at most. ENet's own 64 KiB allow 1.6 MB/s at a round trip of 40 ms.
+constexpr enet_uint32 kWindow = 256U << 10;
+/// Room for several windows, as far as the system allows.
+constexpr int kSocketBuffer = 1 << 20;
+
+/// ENet runs on a thread of its own: large messages travel as fast as the network lets them, not a
+/// window per poll(), and a link lives on while the program loads something.
 class EnetTransport final : public Transport {
 public:
     /// `host_link`: a computer's end, whose one link (to the host) is 0.
-    EnetTransport(ENetHost* host, bool host_link) : m_host(host), m_next(host_link ? 0 : 1) {}
+    EnetTransport(ENetHost* host, bool host_link) : m_host(host), m_next(host_link ? 0 : 1) {
+        enet_socket_set_option(host->socket, ENET_SOCKOPT_RCVBUF, kSocketBuffer);
+        enet_socket_set_option(host->socket, ENET_SOCKOPT_SNDBUF, kSocketBuffer);
+    }
     ~EnetTransport() override {
-        for (const auto& [link, peer] : m_links) {
-            enet_peer_disconnect_now(peer, 0);
+        m_stop = true;
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        for (const auto& [link, l] : m_links) {
+            enet_peer_disconnect_now(l.peer, 0);
         }
         enet_host_flush(m_host);
         enet_host_destroy(m_host);
@@ -42,21 +72,103 @@ public:
     EnetTransport(const EnetTransport&) = delete;
     EnetTransport& operator=(const EnetTransport&) = delete;
 
-    /// The link of a connection being made (a computer's end).
+    /// The link of a connection being made (a computer's end). Before start().
     void expect(ENetPeer* peer) { add(peer); }
 
-    void poll(std::vector<TransportEvent>& events) override {
-        for (const LinkId link : m_broken) {
-            events.push_back({TransportEvent::Kind::Disconnected, link, {}});
+    void start() {
+        try {
+            m_thread = std::thread([this] { pump(); });
+        } catch (const std::system_error&) {
+            // No thread: poll() does it all.
         }
-        m_broken.clear();
+    }
+
+    void poll(std::vector<TransportEvent>& events) override {
+        const std::lock_guard lock(m_mutex);
+        service();
+        std::move(m_inbox.begin(), m_inbox.end(), std::back_inserter(events));
+        m_inbox.clear();
+        m_inbox_bytes = 0;
+    }
+
+    void send(LinkId link, std::span<const std::uint8_t> message) override {
+        const std::lock_guard lock(m_mutex);
+        const auto it = m_links.find(link);
+        if (it == m_links.end()) {
+            return;
+        }
+        it->second.waiting.emplace_back(message.begin(), message.end());
+        if (!feed(link, it->second, kInFlight)) {
+            break_link(link);
+        }
+    }
+
+    void flush() override {
+        const std::lock_guard lock(m_mutex);
+        enet_host_flush(m_host);
+    }
+
+    void disconnect(LinkId link) override {
+        const std::lock_guard lock(m_mutex);
+        const auto it = m_links.find(link);
+        if (it == m_links.end()) {
+            return;
+        }
+        // After what is queued; ENet's own DISCONNECT for it is no longer reported.
+        (void)feed(link, it->second, std::numeric_limits<std::size_t>::max());
+        it->second.peer->data = nullptr;
+        enet_peer_disconnect_later(it->second.peer, 0);
+        m_links.erase(it);
+    }
+
+    [[nodiscard]] std::uint32_t round_trip_ms(LinkId link) const override {
+        const std::lock_guard lock(m_mutex);
+        const auto it = m_links.find(link);
+        return it == m_links.end() ? 0 : it->second.peer->roundTripTime;
+    }
+
+    [[nodiscard]] std::string address(LinkId link) const override {
+        const std::lock_guard lock(m_mutex);
+        const auto it = m_links.find(link);
+        char text[64] = {};
+        if (it == m_links.end() || enet_address_get_host_ip(&it->second.peer->address, text, sizeof text) != 0) {
+            return {};
+        }
+        return text;
+    }
+
+private:
+    struct Link {
+        ENetPeer* peer = nullptr;
+        std::deque<std::vector<std::uint8_t>> waiting;  ///< not with ENet yet
+    };
+
+    void pump() {
+        while (!m_stop) {
+            // Not under the lock: the socket stays the same for as long as the host lives.
+            enet_uint32 wait = ENET_SOCKET_WAIT_RECEIVE;
+            const bool ready = enet_socket_wait(m_host->socket, &wait, kPumpMs) == 0;
+            const std::unique_lock lock(m_mutex);
+            const bool full = m_inbox_bytes > kMaxInbox;
+            if (!full) {
+                service();
+            }
+            if (!ready || full) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kPumpMs));
+            }
+        }
+    }
+
+    /// What came in goes to m_inbox, what waits goes to ENet. Under the lock, like everything below.
+    void service() {
         ENetEvent e;
         while (enet_host_service(m_host, &e, 0) > 0) {
             switch (e.type) {
                 case ENET_EVENT_TYPE_CONNECT: {
                     const LinkId link = e.peer->data != nullptr ? id(e.peer) : add(e.peer);
                     enet_peer_timeout(e.peer, 0, kTimeoutMinMs, kTimeoutMaxMs);
-                    events.push_back({TransportEvent::Kind::Connected, link, {}});
+                    e.peer->windowSize = kWindow;
+                    m_inbox.push_back({TransportEvent::Kind::Connected, link, {}});
                     break;
                 }
                 case ENET_EVENT_TYPE_DISCONNECT:
@@ -64,14 +176,15 @@ public:
                         const LinkId link = id(e.peer);
                         m_links.erase(link);
                         e.peer->data = nullptr;
-                        events.push_back({TransportEvent::Kind::Disconnected, link, {}});
+                        m_inbox.push_back({TransportEvent::Kind::Disconnected, link, {}});
                     }
                     break;
                 case ENET_EVENT_TYPE_RECEIVE:
                     if (e.peer->data != nullptr) {
-                        events.push_back({TransportEvent::Kind::Received,
-                                          id(e.peer),
-                                          {e.packet->data, e.packet->data + e.packet->dataLength}});
+                        m_inbox_bytes += e.packet->dataLength;
+                        m_inbox.push_back({TransportEvent::Kind::Received,
+                                           id(e.peer),
+                                           {e.packet->data, e.packet->data + e.packet->dataLength}});
                     }
                     enet_packet_destroy(e.packet);
                     break;
@@ -79,56 +192,56 @@ public:
                     break;
             }
         }
-    }
-
-    void send(LinkId link, std::span<const std::uint8_t> message) override {
-        const auto it = m_links.find(link);
-        if (it == m_links.end()) {
-            return;
-        }
-        ENetPacket* packet = enet_packet_create(message.data(), message.size(), ENET_PACKET_FLAG_RELIABLE);
-        if (packet == nullptr || enet_peer_send(it->second, 0, packet) != 0) {
-            if (packet != nullptr) {
-                enet_packet_destroy(packet);
+        std::vector<LinkId> broken;
+        bool fed = false;
+        for (auto& [link, l] : m_links) {
+            if (l.waiting.empty()) {
+                continue;
             }
-            // Delivered whole or the link breaks (Transport::send): a message lost here would
-            // leave the other side waiting for it forever.
-            const LinkId broken = it->first;
-            it->second->data = nullptr;
-            enet_peer_disconnect_later(it->second, 0);
-            m_links.erase(it);
-            m_broken.push_back(broken);
+            fed = true;
+            if (!feed(link, l, kInFlight)) {
+                broken.push_back(link);
+            }
+        }
+        if (fed) {
+            enet_host_flush(m_host);
+        }
+        for (const LinkId link : broken) {
+            break_link(link);
         }
     }
 
-    void flush() override { enet_host_flush(m_host); }
-
-    void disconnect(LinkId link) override {
-        const auto it = m_links.find(link);
-        if (it == m_links.end()) {
-            return;
+    /// Hands messages to ENet until it holds `limit` bytes of the link's; false if it does not take one.
+    bool feed(LinkId link, Link& l, std::size_t limit) {
+        std::size_t& in_flight = m_in_flight.at(link);
+        while (!l.waiting.empty() && in_flight < limit) {
+            const std::vector<std::uint8_t>& message = l.waiting.front();
+            ENetPacket* packet = enet_packet_create(message.data(), message.size(), ENET_PACKET_FLAG_RELIABLE);
+            if (packet == nullptr) {
+                return false;
+            }
+            packet->userData = &in_flight;
+            packet->freeCallback = [](ENetPacket* p) { *static_cast<std::size_t*>(p->userData) -= p->dataLength; };
+            in_flight += packet->dataLength;
+            if (enet_peer_send(l.peer, 0, packet) != 0) {
+                enet_packet_destroy(packet);
+                return false;
+            }
+            l.waiting.pop_front();
         }
-        // After what is queued; ENet's own DISCONNECT for it is no longer reported.
-        it->second->data = nullptr;
-        enet_peer_disconnect_later(it->second, 0);
+        return true;
+    }
+
+    /// Delivered whole or the link breaks (Transport::send): a message lost would leave the other side
+    /// waiting for it forever.
+    void break_link(LinkId link) {
+        const auto it = m_links.find(link);
+        it->second.peer->data = nullptr;
+        enet_peer_disconnect_later(it->second.peer, 0);
         m_links.erase(it);
+        m_inbox.push_back({TransportEvent::Kind::Disconnected, link, {}});
     }
 
-    [[nodiscard]] std::uint32_t round_trip_ms(LinkId link) const override {
-        const auto it = m_links.find(link);
-        return it == m_links.end() ? 0 : it->second->roundTripTime;
-    }
-
-    [[nodiscard]] std::string address(LinkId link) const override {
-        const auto it = m_links.find(link);
-        char text[64] = {};
-        if (it == m_links.end() || enet_address_get_host_ip(&it->second->address, text, sizeof text) != 0) {
-            return {};
-        }
-        return text;
-    }
-
-private:
     // The link id lives in the peer's data pointer (ids start at 1 there, so null means none).
     static LinkId id(const ENetPeer* peer) {
         return static_cast<LinkId>(reinterpret_cast<std::uintptr_t>(peer->data) - 1);
@@ -138,14 +251,21 @@ private:
         // ENet keeps a pointer per peer; it holds the link's number, never dereferenced.
         peer->data =
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(link) + 1);  // NOLINT(performance-no-int-to-ptr)
-        m_links.emplace(link, peer);
+        m_links[link].peer = peer;
+        m_in_flight.emplace(link, 0);
         return link;
     }
 
     ENetHost* m_host;
     LinkId m_next;
-    std::unordered_map<LinkId, ENetPeer*> m_links;  // lookups only, never walked for the game
-    std::vector<LinkId> m_broken;                   ///< failed to send: reported at the next poll
+    std::unordered_map<LinkId, Link> m_links;
+    /// By link, the bytes ENet holds. Kept after the link: ENet frees its last packets later.
+    std::unordered_map<LinkId, std::size_t> m_in_flight;
+    std::vector<TransportEvent> m_inbox;  ///< for the next poll()
+    std::size_t m_inbox_bytes = 0;
+    mutable std::mutex m_mutex;  ///< all of the above and ENet's host
+    std::atomic<bool> m_stop{false};
+    std::thread m_thread;
 };
 
 /// The address a socket for `reach` binds to, on `port` (0: any free one).
@@ -172,7 +292,9 @@ core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::si
     host->maximumPacketSize = kMaxPacket;
     host->maximumWaitingData = kMaxPacket;
     host->duplicatePeers = kDuplicatePeers;
-    return std::unique_ptr<Transport>(std::make_unique<EnetTransport>(host, false));
+    auto transport = std::make_unique<EnetTransport>(host, false);
+    transport->start();
+    return std::unique_ptr<Transport>(std::move(transport));
 }
 
 core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port, Reach reach) {
@@ -202,6 +324,7 @@ core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address
     }
     auto transport = std::make_unique<EnetTransport>(host, true);
     transport->expect(peer);
+    transport->start();
     return std::unique_ptr<Transport>(std::move(transport));
 }
 
