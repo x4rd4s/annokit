@@ -79,7 +79,7 @@ public:
         try {
             m_thread = std::thread([this] { pump(); });
         } catch (const std::system_error&) {
-            // No thread: poll() does it all.
+            m_stop = true;  // no thread: poll() does it all
         }
     }
 
