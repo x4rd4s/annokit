@@ -40,9 +40,10 @@ Mixer::VoiceId Mixer::play(std::shared_ptr<const Pcm> sound, const PlayOptions& 
         }
     }
     if (slot == nullptr) {
-        // The oldest effect makes room; speech and music are never cut off for an effect.
+        // The oldest effect makes room; speech and music are never cut off for an effect, nor is what
+        // plays on and on (rain): it would be heard to break off and start anew.
         for (Voice& v : m_voices) {
-            if (v.group == Group::Effects && (slot == nullptr || v.started < slot->started)) {
+            if (v.group == Group::Effects && !v.loop && (slot == nullptr || v.started < slot->started)) {
                 slot = &v;
             }
         }

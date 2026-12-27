@@ -75,3 +75,25 @@ TEST_CASE("enet: large messages arrive whole and in order, however seldom the pr
               static_cast<std::ptrdiff_t>(data.size()));
     }
 }
+
+TEST_CASE("enet: a host is found by its name; one nobody knows breaks the link") {
+    constexpr std::uint16_t kPort = 46073;
+    auto host = net::enet_listen(kPort, 2, net::Reach::ThisComputer);
+    if (!host) {
+        SKIP("UDP port 46073 is not free here");
+    }
+    const auto first_event = [](const char* name) {
+        auto client = net::enet_connect(name, kPort, net::Reach::ThisComputer);
+        REQUIRE(client.ok());
+        std::vector<net::TransportEvent> events;
+        for (int i = 0; i < 1000 && events.empty(); ++i) {
+            client.value()->poll(events);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(!events.empty());
+        CHECK(events[0].link == 0);
+        return events[0].kind;
+    };
+    CHECK(first_event("localhost") == net::TransportEvent::Kind::Connected);
+    CHECK(first_event("no such host") == net::TransportEvent::Kind::Disconnected);
+}

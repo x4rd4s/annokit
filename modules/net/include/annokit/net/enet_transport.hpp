@@ -22,7 +22,8 @@ enum class Reach : std::uint8_t { Network, ThisComputer };
 [[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers = 32,
                                                                    Reach reach = Reach::Network);
 /// A computer's end: connects to the host at `address` (name or IPv4 address). The connection is
-/// there with the Connected event, or failed with Disconnected.
+/// there with the Connected event, or failed with Disconnected (also if nobody knows the name, which
+/// is looked up beside the program).
 [[nodiscard]] core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port,
                                                                     Reach reach = Reach::Network);
 

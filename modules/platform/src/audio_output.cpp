@@ -2,6 +2,7 @@
 #include "annokit/platform/audio_output.hpp"
 
 #include <SDL3/SDL.h>
+#include <limits>
 
 #include "annokit/platform/window.hpp"
 
@@ -35,7 +36,8 @@ AudioOutput::~AudioOutput() {
 
 std::size_t AudioOutput::queued_frames() const noexcept {
     const int bytes = SDL_GetAudioStreamQueued(m_stream);
-    return bytes > 0 ? static_cast<std::size_t>(bytes) / 4 : 0;
+    // -1 on an error (the device is gone): as if full, so that nobody mixes for it all the time.
+    return static_cast<std::size_t>(bytes >= 0 ? bytes : std::numeric_limits<int>::max()) / 4;
 }
 
 void AudioOutput::push(const std::int16_t* frames, std::size_t count) {

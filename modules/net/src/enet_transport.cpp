@@ -75,11 +75,20 @@ public:
     /// The link of a connection being made (a computer's end). Before start().
     void expect(ENetPeer* peer) { add(peer); }
 
-    void start() {
+    /// `name`: the host to connect to, which has to be looked up first; that can take seconds.
+    void start(const std::string& name = {}, std::uint16_t port = 0) {
         try {
-            m_thread = std::thread([this] { pump(); });
+            m_thread = std::thread([this, name, port] {
+                if (!name.empty()) {
+                    look_up(name, port);
+                }
+                pump();
+            });
         } catch (const std::system_error&) {
             m_stop = true;  // no thread: poll() does it all
+            if (!name.empty()) {
+                look_up(name, port);
+            }
         }
     }
 
@@ -142,6 +151,20 @@ private:
         ENetPeer* peer = nullptr;
         std::deque<std::vector<std::uint8_t>> waiting;  ///< not with ENet yet
     };
+
+    /// Connects to the host called `name`; unknown, the link is reported as broken.
+    void look_up(const std::string& name, std::uint16_t port) {
+        ENetAddress to{};
+        const bool known = enet_address_set_host(&to, name.c_str()) == 0;  // not under the lock: it waits
+        to.port = port;
+        const std::lock_guard lock(m_mutex);
+        ENetPeer* peer = known ? enet_host_connect(m_host, &to, kChannels, 0) : nullptr;
+        if (peer != nullptr) {
+            add(peer);
+        } else {
+            m_inbox.push_back({TransportEvent::Kind::Disconnected, m_next, {}});
+        }
+    }
 
     void pump() {
         while (!m_stop) {
@@ -302,10 +325,7 @@ core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address
         return core::make_error(core::ErrorCode::PlatformError, "ENet could not be initialised");
     }
     ENetAddress to{};
-    if (enet_address_set_host(&to, address.c_str()) != 0) {
-        EnetLibrary::release();
-        return core::make_error(core::ErrorCode::NotFound, "unknown host: " + address);
-    }
+    const bool number = enet_address_set_host_ip(&to, address.c_str()) == 0;
     to.port = port;
     // Network: no bind, the system picks the address when the first packet goes out.
     const ENetAddress local = bind_address(reach, 0);
@@ -316,6 +336,11 @@ core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address
     }
     host->maximumPacketSize = kMaxPacket;  // the same on both ends
     host->maximumWaitingData = kMaxPacket;
+    if (!number) {
+        auto transport = std::make_unique<EnetTransport>(host, true);
+        transport->start(address, port);
+        return std::unique_ptr<Transport>(std::move(transport));
+    }
     ENetPeer* peer = enet_host_connect(host, &to, kChannels, 0);
     if (peer == nullptr) {
         enet_host_destroy(host);

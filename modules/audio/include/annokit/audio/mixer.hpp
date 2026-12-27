@@ -36,7 +36,7 @@ public:
 
     [[nodiscard]] std::uint32_t rate() const noexcept { return m_rate; }
 
-    /// Starts a sound. When all voices are busy, the oldest effect gives way; kNoVoice if none can.
+    /// Starts a sound. When all voices are busy, the oldest effect that does not loop gives way; kNoVoice if none can.
     VoiceId play(std::shared_ptr<const Pcm> sound, const PlayOptions& options = {});
     void stop(VoiceId voice);
     void stop_group(Group group);

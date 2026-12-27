@@ -326,6 +326,56 @@ TEST_CASE("update: a failed install leaves the old files in place") {
     fs::remove_all(base);
 }
 
+TEST_CASE("update: a file that cannot be written leaves the version in place and its way back") {
+    const fs::path base = test::temp_path("annokit-update-write-error");
+    fs::remove_all(base);
+    const update::Installation at{base / "game", base / "work", update::InstallLayout::Files};
+    write_text(at.root / "a.txt", "1");
+    const std::vector<update::PackageFile> second = {{"a.txt", bytes_of("2"), false}};
+    REQUIRE(update::install_files(at, second, "1.0.0").ok());
+
+    // No file system takes a name of 5000 letters.
+    std::vector<update::PackageFile> third = {{"a.txt", bytes_of("3"), false},
+                                              {std::string(5000, 'x'), bytes_of("x"), false}};
+    CHECK(!update::install_files(at, third, "2.0.0").ok());
+    CHECK(read_text(at.root / "a.txt") == "2");
+    CHECK(update::previous_version(at) == std::optional<std::string>("1.0.0"));
+
+    // Fails after a file was put in place: the kept version is still the one before.
+    third[1].path = "folder";
+    fs::create_directories(at.root / "folder");
+    CHECK(!update::install_files(at, third, "2.0.0").ok());
+    CHECK(read_text(at.root / "a.txt") == "2");
+    CHECK(update::previous_version(at) == std::optional<std::string>("1.0.0"));
+    REQUIRE(update::restore_previous(at).ok());
+    CHECK(read_text(at.root / "a.txt") == "1");
+    fs::remove_all(base);
+}
+
+TEST_CASE("update: a restore that fails leaves the new version whole") {
+    const fs::path base = test::temp_path("annokit-update-restore-undo");
+    fs::remove_all(base);
+    const update::Installation at{base / "game", base / "work", update::InstallLayout::Files};
+    write_text(at.root / "a.txt", "old a");
+    write_text(at.root / "sub" / "b.txt", "old b");
+    const std::vector<update::PackageFile> files = {{"a.txt", bytes_of("new a"), false},
+                                                    {"added.txt", bytes_of("added"), false},
+                                                    {"sub/b.txt", bytes_of("new b"), false}};
+    REQUIRE(update::install_files(at, files, "1.0.0").ok());
+    fs::remove_all(at.root / "sub");
+    write_text(at.root / "sub", "a file where the old version has a folder");
+    CHECK(!update::restore_previous(at).ok());
+    CHECK(read_text(at.root / "a.txt") == "new a");
+    CHECK(read_text(at.root / "added.txt") == "added");
+
+    fs::remove(at.root / "sub");
+    REQUIRE(update::restore_previous(at).ok());
+    CHECK(read_text(at.root / "a.txt") == "old a");
+    CHECK(read_text(at.root / "sub" / "b.txt") == "old b");
+    CHECK(!fs::exists(at.root / "added.txt"));
+    fs::remove_all(base);
+}
+
 TEST_CASE("update: installing a tree replaces the folder as a whole") {
     const fs::path base = test::temp_path("annokit-update-tree");
     fs::remove_all(base);
