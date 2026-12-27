@@ -208,4 +208,10 @@ TEST_CASE("mixer: group volume, panning and the voice limit") {
     CHECK(mixer.playing_count(audio::Group::Effects) == 2);
     mixer.stop_group(audio::Group::Effects);
     CHECK(mixer.playing_count(audio::Group::Effects) == 0);
+    // What loops keeps its voice, however old it is.
+    const auto rain = mixer.play(sound, {.loop = true});
+    const auto shot = mixer.play(sound);
+    CHECK(mixer.play(sound) != audio::Mixer::kNoVoice);
+    CHECK(mixer.playing(rain));
+    CHECK(!mixer.playing(shot));
 }

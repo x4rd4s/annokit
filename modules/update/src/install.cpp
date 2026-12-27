@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "annokit/update/install.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "annokit/core/file.hpp"
@@ -39,11 +41,11 @@ std::string read_text(const fs::path& path) {
 }
 
 core::Status write_text(const fs::path& path, const std::string& text) {
-    return core::write_file(path, std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    return core::write_file_atomic(path, std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
 }
 
 /// Renames `from` to `to`, making `to`'s folder first.
-bool move(const fs::path& from, const fs::path& to, std::error_code& ec) {
+bool move_path(const fs::path& from, const fs::path& to, std::error_code& ec) {
     fs::create_directories(to.parent_path(), ec);
     if (ec) {
         return false;
@@ -51,6 +53,32 @@ bool move(const fs::path& from, const fs::path& to, std::error_code& ec) {
     fs::rename(from, to, ec);
     return !ec;
 }
+
+/// Renames done one after the other, which can be taken back when a later one fails.
+class Moves {
+public:
+    bool move(const fs::path& from, const fs::path& to, std::error_code& ec) {
+        if (!move_path(from, to, ec)) {
+            return false;
+        }
+        m_done.emplace_back(from, to);
+        return true;
+    }
+    /// Takes them all back, the last one first. False if one of them stays.
+    bool undo() {
+        bool all = true;
+        for (auto it = m_done.rbegin(); it != m_done.rend(); ++it) {
+            std::error_code ec;
+            fs::rename(it->second, it->first, ec);
+            all = all && !ec;
+        }
+        m_done.clear();
+        return all;
+    }
+
+private:
+    std::vector<std::pair<fs::path, fs::path>> m_done;
+};
 
 /// A folder in discarded/ that is not there yet.
 fs::path new_discard_folder(const Installation& at) {
@@ -69,7 +97,7 @@ void remove_or_discard(const Installation& at, const fs::path& folder) {
     fs::remove_all(folder, ec);
     if (ec && fs::exists(folder)) {
         std::error_code moved;
-        move(folder, new_discard_folder(at), moved);
+        move_path(folder, new_discard_folder(at), moved);
     }
 }
 
@@ -85,7 +113,8 @@ core::Status write_new_files(const fs::path& to, std::span<const PackageFile> fi
         if (ec) {
             return fs_error("cannot make the folder", path.parent_path(), ec);
         }
-        if (auto status = core::write_file(path, f.bytes); !status) {
+        // On the disk before it takes the place of the old one.
+        if (auto status = core::write_file_atomic(path, f.bytes); !status) {
             return status;
         }
 #ifndef _WIN32
@@ -102,69 +131,111 @@ core::Status write_new_files(const fs::path& to, std::span<const PackageFile> fi
     return core::Ok{};
 }
 
-core::Status install_by_files(const Installation& at, std::span<const PackageFile> files) {
+core::Status install_by_files(const Installation& at, std::span<const PackageFile> files, Moves& moves) {
     const fs::path staged = at.work / kNew / kFiles;
     const fs::path kept = at.work / kPrevious / kFiles;
-    struct Done {
-        fs::path relative;
-        bool replaced = false;
-    };
-    std::vector<Done> done;
-    std::string added;
     std::error_code ec;
-    const auto undo = [&] {
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            std::error_code ignored;
-            const fs::path target = at.root / it->relative;
-            fs::remove(target, ignored);
-            if (it->replaced) {
-                fs::rename(kept / it->relative, target, ignored);
-            }
-        }
-    };
     for (const PackageFile& f : files) {
         const fs::path relative = relative_path(f.path);
         const fs::path target = at.root / relative;
         const fs::file_status status = fs::symlink_status(target, ec);
-        Done step{relative, false};
-        if (fs::exists(status)) {
-            if (fs::is_directory(status)) {
-                undo();
-                return make_error(ErrorCode::IoError, "update: " + core::path_to_utf8(target) +
-                                                          " is a folder where the package has a file");
-            }
-            if (!move(target, kept / relative, ec)) {
-                undo();
-                return fs_error("cannot move aside", target, ec);
-            }
-            step.replaced = true;
-        } else {
-            added += f.path + "\n";
+        if (fs::is_directory(status)) {
+            return make_error(ErrorCode::IoError,
+                              "update: " + core::path_to_utf8(target) + " is a folder where the package has a file");
         }
-        if (!move(staged / relative, target, ec)) {
-            if (step.replaced) {
-                std::error_code ignored;
-                fs::rename(kept / relative, target, ignored);
-            }
-            undo();
+        if (fs::exists(status) && !moves.move(target, kept / relative, ec)) {
+            return fs_error("cannot move aside", target, ec);
+        }
+        if (!moves.move(staged / relative, target, ec)) {
             return fs_error("cannot put in place", target, ec);
         }
-        done.push_back(step);
     }
-    return write_text(at.work / kPrevious / kAddedFile, added);
+    return core::Ok{};
 }
 
-core::Status install_as_tree(const Installation& at) {
-    const fs::path staged = at.work / kNew / kTree;
-    const fs::path kept = at.work / kPrevious / kTree;
+core::Status install_as_tree(const Installation& at, Moves& moves) {
     std::error_code ec;
-    if (!move(at.root, kept, ec)) {
+    if (!moves.move(at.root, at.work / kPrevious / kTree, ec)) {
         return fs_error("cannot move aside", at.root, ec);
     }
-    if (!move(staged, at.root, ec)) {
-        std::error_code ignored;
-        fs::rename(kept, at.root, ignored);
+    if (!moves.move(at.work / kNew / kTree, at.root, ec)) {
         return fs_error("cannot put in place", at.root, ec);
+    }
+    return core::Ok{};
+}
+
+/// What restore_previous() needs besides the files: the version replaced and the files the new one
+/// adds. Written before a file is moved, so that no version is in place without its way back.
+core::Status write_notes(const Installation& at, std::span<const PackageFile> files, std::string_view version) {
+    const fs::path previous = at.work / kPrevious;
+    std::error_code ec;
+    fs::create_directories(previous, ec);
+    if (ec) {
+        return fs_error("cannot make the folder", previous, ec);
+    }
+    if (at.layout == InstallLayout::Files) {
+        std::string added;
+        for (const PackageFile& f : files) {
+            if (!fs::exists(fs::symlink_status(at.root / relative_path(f.path), ec))) {
+                added += f.path + "\n";
+            }
+        }
+        if (auto status = write_text(previous / kAddedFile, added); !status) {
+            return status;
+        }
+    }
+    return write_text(previous / kVersionFile, std::string(version));
+}
+
+core::Status put_back_files(const Installation& at, const fs::path& discard, Moves& moves) {
+    const fs::path previous = at.work / kPrevious;
+    std::error_code ec;
+    // The files the newer version added go; the replaced ones come back.
+    const std::string added = read_text(previous / kAddedFile);
+    std::size_t start = 0;
+    while (start < added.size()) {
+        const std::size_t end = std::min(added.find('\n', start), added.size());
+        const std::string_view line = std::string_view(added).substr(start, end - start);
+        start = end + 1;
+        if (!is_safe_path(line)) {
+            continue;
+        }
+        const fs::path relative = relative_path(line);
+        if (fs::exists(at.root / relative, ec) && !moves.move(at.root / relative, discard / relative, ec)) {
+            return fs_error("cannot move aside", at.root / relative, ec);
+        }
+    }
+    const fs::path kept = previous / kFiles;
+    std::vector<fs::path> files;
+    ec.clear();
+    for (auto it = fs::recursive_directory_iterator(kept, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (it->is_regular_file(ec)) {
+            files.push_back(fs::relative(it->path(), kept, ec));
+        }
+    }
+    if (ec) {
+        return fs_error("cannot read", kept, ec);
+    }
+    for (const fs::path& relative : files) {
+        const fs::path target = at.root / relative;
+        if (fs::exists(target, ec) && !moves.move(target, discard / relative, ec)) {
+            return fs_error("cannot move aside", target, ec);
+        }
+        if (!moves.move(kept / relative, target, ec)) {
+            return fs_error("cannot put back", target, ec);
+        }
+    }
+    return core::Ok{};
+}
+
+core::Status put_back_tree(const Installation& at, const fs::path& discard, Moves& moves) {
+    std::error_code ec;
+    if (!moves.move(at.root, discard / kTree, ec)) {
+        return fs_error("cannot move aside", at.root, ec);
+    }
+    if (!moves.move(at.work / kPrevious / kTree, at.root, ec)) {
+        return fs_error("cannot put back", at.root, ec);
     }
     return core::Ok{};
 }
@@ -203,26 +274,30 @@ core::Status install_files(const Installation& installation, std::span<const Pac
         clean_up(installation);
         return status;
     }
-    // One previous version is kept: the one this install replaces.
+    // One previous version is kept: the one this install replaces. The one before it goes only once
+    // the new version is in place.
     const fs::path previous = installation.work / kPrevious;
-    remove_or_discard(installation, previous);
+    const fs::path older = new_discard_folder(installation);
     std::error_code ec;
-    fs::create_directories(previous, ec);
-    if (ec) {
+    if (fs::exists(previous, ec) && !move_path(previous, older, ec)) {
         clean_up(installation);
-        return fs_error("cannot make the folder", previous, ec);
+        return fs_error("cannot move aside", previous, ec);
     }
-    auto status = tree ? install_as_tree(installation) : install_by_files(installation, files);
+    Moves moves;
+    auto status = write_notes(installation, files, replaced_version);
+    if (status) {
+        status = tree ? install_as_tree(installation, moves) : install_by_files(installation, files, moves);
+    }
     if (!status) {
-        remove_or_discard(installation, previous);
-        clean_up(installation);
-        return status;
-    }
-    if (auto written = write_text(previous / kVersionFile, std::string(replaced_version)); !written) {
-        return written;
+        // Where a file cannot go back either, the notes and the files kept stay for restore_previous().
+        if (moves.undo()) {
+            remove_or_discard(installation, previous);
+            std::error_code ignored;
+            fs::rename(older, previous, ignored);  // there may be none
+        }
     }
     clean_up(installation);
-    return core::Ok{};
+    return status;
 }
 
 std::optional<std::string> previous_version(const Installation& installation) {
@@ -243,57 +318,17 @@ core::Status restore_previous(const Installation& installation) {
     if (!previous_version(installation)) {
         return make_error(ErrorCode::NotFound, "update: no previous version is kept");
     }
-    const fs::path previous = installation.work / kPrevious;
+    Moves moves;
     const fs::path discard = new_discard_folder(installation);
-    std::error_code ec;
-    if (installation.layout == InstallLayout::Tree) {
-        if (!move(installation.root, discard / kTree, ec)) {
-            return fs_error("cannot move aside", installation.root, ec);
+    auto status = installation.layout == InstallLayout::Tree ? put_back_tree(installation, discard, moves)
+                                                             : put_back_files(installation, discard, moves);
+    if (!status) {
+        if (moves.undo()) {
+            clean_up(installation);
         }
-        if (!move(previous / kTree, installation.root, ec)) {
-            std::error_code ignored;
-            fs::rename(discard / kTree, installation.root, ignored);
-            return fs_error("cannot put back", installation.root, ec);
-        }
-    } else {
-        // The files the newer version added go; the replaced ones come back.
-        const std::string added = read_text(previous / kAddedFile);
-        std::size_t start = 0;
-        while (start < added.size()) {
-            const std::size_t end = std::min(added.find('\n', start), added.size());
-            const std::string_view line = std::string_view(added).substr(start, end - start);
-            start = end + 1;
-            if (!is_safe_path(line)) {
-                continue;
-            }
-            const fs::path relative = relative_path(line);
-            if (fs::exists(installation.root / relative, ec) &&
-                !move(installation.root / relative, discard / relative, ec)) {
-                return fs_error("cannot move aside", installation.root / relative, ec);
-            }
-        }
-        const fs::path kept = previous / kFiles;
-        std::vector<fs::path> files;
-        for (auto it = fs::recursive_directory_iterator(kept, ec); !ec && it != fs::recursive_directory_iterator();
-             it.increment(ec)) {
-            if (it->is_regular_file(ec)) {
-                files.push_back(fs::relative(it->path(), kept, ec));
-            }
-        }
-        if (ec) {
-            return fs_error("cannot read", kept, ec);
-        }
-        for (const fs::path& relative : files) {
-            const fs::path target = installation.root / relative;
-            if (fs::exists(target, ec) && !move(target, discard / relative, ec)) {
-                return fs_error("cannot move aside", target, ec);
-            }
-            if (!move(kept / relative, target, ec)) {
-                return fs_error("cannot put back", target, ec);
-            }
-        }
+        return status;
     }
-    remove_or_discard(installation, previous);
+    remove_or_discard(installation, installation.work / kPrevious);
     clean_up(installation);
     return core::Ok{};
 }
