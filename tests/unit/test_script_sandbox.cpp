@@ -240,3 +240,79 @@ TEST_CASE("script: the order of pairs over string keys is the same in every stat
     CHECK(order == text(second, source));
     CHECK(order.size() == std::string("wood,tools,bricks,cloth,wine,spices,tobacco,gold,").size());
 }
+
+TEST_CASE("script: pairs and next go through a table in one order, however it was filled") {
+    const std::string order =
+        "local function order(t) local s = '' for k, v in pairs(t) do s = s .. tostring(k) .. '=' .. tostring(v) .. ' "
+        "' "
+        "end return s end\n";
+    script::Sandbox sandbox;
+    const std::string expected = "false=1 true=2 -3=3 0.5=4 1=5 2=6 2.5=7 10=8 1e+300=9 B=10 a=11 aa=12 ";
+    CHECK(text(sandbox, order + "local t = {[10]=8, aa=12, [2.5]=7, [true]=2, a=11, [1]=5, [-3]=3, [false]=1, "
+                                "[1e300]=9, [2]=6, B=10, [0.5]=4}\n"
+                                "function result() return order(t) end") == expected);
+    CHECK(text(sandbox, order +
+                            "local t = {5, 6}\n for i = 100, 200 do t[i] = i end for i = 100, 200 do t[i] = nil end\n"
+                            "t.aa=12 t.a=11 t.B=10 t[1e300]=9 t[10]=8 t[2.5]=7 t[0.5]=4 t[-3]=3 t[true]=2 t[false]=1\n"
+                            "function result() return order(t) end") == expected);
+    // next() alike, and nil at the end.
+    CHECK(text(sandbox,
+               "local t = {b=2, a=1, [1]=0}\n"
+               "function result() local s, k, v = '', next(t) while k ~= nil do s = s .. k .. v k, v = next(t, k) "
+               "end return s .. tostring(next({})) end") == "10a1b2nil");
+    // Entries may be changed and removed on the way.
+    CHECK(text(sandbox,
+               "local t = {a=1, b=2, c=3, d=4}\n"
+               "function result() local s = '' for k, v in pairs(t) do s = s .. k .. v t[k] = nil t.c = nil "
+               "if t.d then t.d = 9 end end return s .. tostring(next(t)) end") == "a1b2d9nil");
+    // An object of the script's own way to be gone through.
+    CHECK(text(sandbox,
+               "local t = setmetatable({}, {__pairs = function() return function(_, k) if not k then return 'x' "
+               "end end, nil, nil end})\n"
+               "function result() local s = '' for k in pairs(t) do s = s .. k end return s end") == "x");
+    // A table as a key has only its address to be sorted by.
+    const auto failed = sandbox.run("mod", "for k in pairs({[{}] = 1}) do end");
+    REQUIRE(!failed.ok());
+    CHECK(failed.error().message.find("a table as a key") != std::string::npos);
+    CHECK(!sandbox.run("mod", "next({a = 1}, 'b')").ok());
+}
+
+TEST_CASE("script: mathematics give the same digits on every system") {
+    script::Sandbox sandbox;
+    const auto digits = [&](const std::string& expression) {
+        return text(sandbox, "function result() return string.format('%.17g', " + expression + ") end");
+    };
+    CHECK(digits("math.sin(1)") == "0.8414709848078965");
+    CHECK(digits("math.cos(1)") == "0.54030230586813977");
+    CHECK(digits("math.exp(1)") == "2.7182818284590455");
+    CHECK(digits("math.log(2)") == "0.69314718055994529");
+    CHECK(digits("math.log(8, 2)") == "3");
+    CHECK(digits("math.log(1e15, 10)") == "15");
+    CHECK(digits("math.atan(1, -1)") == "2.3561944901923448");
+    CHECK(digits("math.acos(-1)") == "3.1415926535897931");
+    CHECK(digits("2^10") == "1024");
+    CHECK(digits("2^0.5") == "1.4142135623730951");
+    CHECK(digits("(-2.0)^3") == "-8");
+    CHECK(digits("10^-2") == "0.01");
+    // Many results in one number: another processor or C library that rounds one of them otherwise
+    // changes it.
+    CHECK(text(sandbox,
+               "local h = 0\n"
+               "local function add(x) h = (h * 31 + string.unpack('<i8', string.pack('<d', x))) end\n"
+               "for i = 1, 5000 do local x = i * 0.37\n"
+               "  add(math.sin(x)) add(math.cos(x)) add(math.tan(x)) add(math.atan(x, 3 - x)) add(math.exp(x / 10))\n"
+               "  add(math.log(x)) add(math.log(x, 2)) add(math.log(x, 10)) add(x ^ 1.7) add(1 / x ^ 0.3)\n"
+               "  add(math.asin(i / 5000)) add(math.acos(i / 5000)) end\n"
+               "function result() return string.format('%016x', h) end") == "03cb9c46388e3fb2");
+}
+
+TEST_CASE("script: the game can share out one allowance of instructions over several calls") {
+    script::Sandbox sandbox;
+    REQUIRE(sandbox.run("mod", "function work() for i = 1, 20000 do end end").ok());
+    CHECK(sandbox.call("work").ok());
+    CHECK(sandbox.instructions_used() >= 20000);
+    sandbox.limit_instructions(5000);
+    CHECK(!sandbox.call("work").ok());
+    sandbox.limit_instructions(1'000'000);
+    CHECK(sandbox.call("work").ok());
+}

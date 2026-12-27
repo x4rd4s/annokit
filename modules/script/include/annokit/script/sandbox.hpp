@@ -91,6 +91,9 @@ public:
     core::Status load_table(std::string_view name, std::span<const std::uint8_t> bytes);
     static constexpr int kMaxSavedDepth = 32;
 
+    /// The instructions every run() and call() from now on may take, instead of Limits::instructions: a
+    /// game that calls a script several times a tick shares out one allowance.
+    void limit_instructions(std::uint64_t most) noexcept;
     /// Bytes the state holds now.
     [[nodiscard]] std::size_t memory_used() const noexcept;
     /// Instructions the last run() or call() executed, counted in steps of kInstructionStep.
