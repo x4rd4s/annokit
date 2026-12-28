@@ -6,6 +6,7 @@
 #include <monocypher.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -33,7 +34,7 @@ struct RelayServer::Impl {
         std::string address;  ///< of who opened it
         LinkId host = 0;      ///< 0: away since `orphaned`
         std::uint64_t orphaned = 0;
-        Ticket host_ticket{};
+        std::uint32_t generation = 0;  ///< how often a successor took the room over
         std::optional<Ticket> successor;
         std::unordered_set<LinkId> members;
         std::array<std::uint8_t, 32> tag_key{};
@@ -50,10 +51,25 @@ struct RelayServer::Impl {
         std::uint32_t from_host = 0;
     };
 
-    Impl(std::unique_ptr<Transport> t, const RelayLimits& l) : transport(std::move(t)), limits(l) {}
+    Impl(std::unique_ptr<Transport> t, const RelayLimits& l, const std::optional<SecretKey>& secret)
+        : transport(std::move(t)), limits(l) {
+        if (secret) {
+            static constexpr std::string_view kPurpose = "annokit relay rooms";
+            crypto_blake2b_keyed(room_key.data(), room_key.size(), secret->data(), secret->size(),
+                                 reinterpret_cast<const std::uint8_t*>(kPurpose.data()), kPurpose.size());
+        } else {
+            random_bytes(room_key);
+        }
+    }
+    ~Impl() { crypto_wipe(room_key.data(), room_key.size()); }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
 
     void update(std::uint64_t now_ms) {
         const std::uint64_t passed = std::exchange(now, std::max(now, now_ms));
+        if (!started) {
+            started = now;
+        }
         refill(now - passed);
         events.clear();
         transport->poll(events);
@@ -313,12 +329,63 @@ struct RelayServer::Impl {
         if (attempts[address] >= limits.attempts_per_minute) {
             return refuse(link, RelayFailure::TooMany);
         }
-        const auto it = rooms.find(std::string(code->begin(), code->end()));
-        if (it == rooms.end()) {
-            ++attempts[address];
-            return refuse(link, RelayFailure::NoRoom);
+        const std::string room_code(code->begin(), code->end());
+        const auto it = rooms.find(room_code);
+        if (op == RelayOp::Take) {
+            return take(link, c, room_code, it == rooms.end() ? nullptr : it->second.get(), *ticket, address);
         }
-        return op == RelayOp::Take ? take(link, c, *it->second, *ticket, address) : join(link, c, *it->second, address);
+        if (it != rooms.end()) {
+            return join(link, c, *it->second, address);
+        }
+        if (now - *started < limits.orphan_ms) {
+            // Perhaps a room of before the restart, whose host is on its way back. Not counted: its
+            // members ask again and again.
+            return refuse(link, RelayFailure::NoHost);
+        }
+        ++attempts[address];
+        return refuse(link, RelayFailure::NoRoom);
+    }
+
+    /// What proves someone to be the host of the room: the generation, and a code over it and the
+    /// room's code that only this relay can make. So a restarted relay knows its rooms' hosts again
+    /// without having stored anything.
+    [[nodiscard]] Ticket host_ticket(std::string_view code, std::uint32_t generation) const {
+        core::ByteWriter w;
+        w.u32(generation);
+        Ticket ticket{};
+        std::copy(w.data().begin(), w.data().end(), ticket.begin());
+        w.bytes({reinterpret_cast<const std::uint8_t*>(code.data()), code.size()});
+        crypto_blake2b_keyed(ticket.data() + sizeof generation, ticket.size() - sizeof generation, room_key.data(),
+                             room_key.size(), w.data().data(), w.data().size());
+        return ticket;
+    }
+
+    [[nodiscard]] bool room_left(const std::string& address) const {
+        const auto theirs = std::count_if(rooms.begin(), rooms.end(),
+                                          [&](const auto& entry) { return entry.second->address == address; });
+        return rooms.size() < limits.rooms && static_cast<std::size_t>(theirs) < limits.rooms_per_address;
+    }
+
+    Room& make_room(std::string code, const std::string& address) {
+        auto room = std::make_unique<Room>();
+        room->code = std::move(code);
+        room->address = address;
+        // The same after a restart: the host still knows whom it sent away.
+        core::ByteWriter w;
+        w.string("tags " + room->code);
+        crypto_blake2b_keyed(room->tag_key.data(), room->tag_key.size(), room_key.data(), room_key.size(),
+                             w.data().data(), w.data().size());
+        room->allowance = limits.room_bytes_per_second;
+        Room& made = *room;
+        rooms.emplace(made.code, std::move(room));
+        return made;
+    }
+
+    void host(LinkId link, Computer& c, Room& room) {
+        room.host = link;
+        c.room = &room;
+        c.hosts = true;
+        welcome(link, room, host_ticket(room.code, room.generation));
     }
 
     bool open(LinkId link, Computer& c, const std::string& address) {
@@ -327,30 +394,20 @@ struct RelayServer::Impl {
             return refuse(link, RelayFailure::TooMany);
         }
         ++tries;
-        const auto theirs = std::count_if(rooms.begin(), rooms.end(),
-                                          [&](const auto& entry) { return entry.second->address == address; });
-        if (rooms.size() >= limits.rooms || static_cast<std::size_t>(theirs) >= limits.rooms_per_address) {
+        if (!room_left(address)) {
             return refuse(link, RelayFailure::Full);
         }
-        auto room = std::make_unique<Room>();
+        std::string code;
         do {
             std::array<std::uint8_t, kRoomCodeLength> random{};
             random_bytes(random);
-            room->code.clear();
+            code.clear();
             for (const std::uint8_t b : random) {
-                room->code += kCodeAlphabet[b % kCodeAlphabet.size()];  // 32 letters: no bias
+                code += kCodeAlphabet[b % kCodeAlphabet.size()];  // 32 letters: no bias
             }
-        } while (rooms.contains(room->code));
-        room->address = address;
-        room->host = link;
-        random_bytes(room->host_ticket);
-        random_bytes(room->tag_key);
-        room->allowance = limits.room_bytes_per_second;
-        c.room = room.get();
-        c.hosts = true;
-        welcome(link, *room, room->host_ticket);
+        } while (rooms.contains(code));
+        host(link, c, make_room(std::move(code), address));
         ++totals.rooms_opened;
-        rooms.emplace(room->code, std::move(room));
         return true;
     }
 
@@ -374,37 +431,48 @@ struct RelayServer::Impl {
         return true;
     }
 
-    bool take(LinkId link, Computer& c, Room& room, std::span<const std::uint8_t> ticket, const std::string& address) {
-        const bool host = crypto_verify16(ticket.data(), room.host_ticket.data()) == 0;
-        const bool successor = room.successor && crypto_verify16(ticket.data(), room.successor->data()) == 0;
-        if (!host && !successor) {
+    /// `room`: null if this relay does not know it (any more).
+    bool take(LinkId link, Computer& c, const std::string& code, Room* room, std::span<const std::uint8_t> ticket,
+              const std::string& address) {
+        core::ByteReader r(ticket);
+        const std::uint32_t generation = r.u32().value();
+        const bool a_host = crypto_verify16(ticket.data(), host_ticket(code, generation).data()) == 0;
+        // Of a later generation than the room: a host of before a restart came back ahead of its successor.
+        const bool is_host = a_host && (room == nullptr || generation >= room->generation);
+        const bool successor =
+            room != nullptr && room->successor && crypto_verify16(ticket.data(), room->successor->data()) == 0;
+        if (!is_host && !successor) {
             ++attempts[address];
             return refuse(link, RelayFailure::NoRoom);
         }
-        if (room.host != 0 && !host) {
+        if (room == nullptr) {
+            if (!room_left(address)) {
+                return refuse(link, RelayFailure::Full);
+            }
+            room = &make_room(code, address);
+        }
+        if (room->host != 0 && !is_host) {
             return refuse(link, RelayFailure::HostThere);
         }
-        if (room.host != 0) {
+        if (room->host != 0) {
             // The host itself, before the relay noticed that its old connection is dead.
-            const LinkId old = std::exchange(room.host, 0);
+            const LinkId old = std::exchange(room->host, 0);
             computers.erase(old);
             transport->disconnect(old);
-            send_members_away(room);
+            send_members_away(*room);
         }
-        if (!host) {
-            room.host_ticket = *room.successor;  // the old host's is worth nothing from now on
-        }
-        room.successor.reset();
-        room.host = link;
-        c.room = &room;
-        c.hosts = true;
-        welcome(link, room, room.host_ticket);
+        // After a successor the old host's ticket is worth nothing.
+        room->generation = is_host ? generation : room->generation + 1;
+        room->successor.reset();
+        host(link, c, *room);
         return true;
     }
 
     std::unique_ptr<Transport> transport;
     RelayLimits limits;
+    std::array<std::uint8_t, 32> room_key{};
     std::uint64_t now = 0;
+    std::optional<std::uint64_t> started;
     std::uint64_t next_sweep = 0;
     std::uint64_t next_minute = 0;
     bool unflushed = false;
@@ -416,8 +484,9 @@ struct RelayServer::Impl {
     Counts totals;
 };
 
-RelayServer::RelayServer(std::unique_ptr<Transport> transport, const RelayLimits& limits)
-    : m_impl(std::make_unique<Impl>(std::move(transport), limits)) {}
+RelayServer::RelayServer(std::unique_ptr<Transport> transport, const RelayLimits& limits,
+                         const std::optional<SecretKey>& secret)
+    : m_impl(std::make_unique<Impl>(std::move(transport), limits, secret)) {}
 
 RelayServer::~RelayServer() = default;
 

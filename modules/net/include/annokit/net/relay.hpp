@@ -40,10 +40,10 @@ enum class RelayFailure : std::uint8_t {
 /// A room as one computer knows it. Shared with the transports made for it, which keep it up to
 /// date: the code once the room is open, and what went wrong. Used on the transports' thread only.
 struct RelayRoom {
-    std::string code;                       ///< kRoomCodeLength characters; empty until the room is open
-    std::array<std::uint8_t, 16> ticket{};  ///< proves to the relay who this computer is in the room
-    RelayFailure failure = RelayFailure::None;
-    bool open = false;  ///< the relay has let this computer in, and the connection stands
+    std::string code;                           ///< kRoomCodeLength characters; empty until the room is open
+    std::array<std::uint8_t, 16> ticket{};      ///< proves to the relay who this computer is in the room
+    RelayFailure failure = RelayFailure::None;  ///< of the last attempt; none again once in the room
+    bool open = false;                          ///< the relay has let this computer in, and the connection stands
 };
 
 /// Makes a new connection to the relay (its one link is 0); null if that is not possible.

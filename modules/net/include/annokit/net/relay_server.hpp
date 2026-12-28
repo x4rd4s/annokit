@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
+#include "annokit/net/secure_transport.hpp"
 #include "annokit/net/transport.hpp"
 
 namespace annokit::net {
@@ -24,14 +26,18 @@ struct RelayLimits {
     std::uint32_t room_bytes_per_second = 4U << 20;
     /// How long a connected computer may take to say what it wants.
     std::uint32_t greeting_ms = 10'000;
-    /// How long a room waits for its host, or the successor, once the host is gone.
+    /// How long a room waits for its host, or the successor, once the host is gone. So long a relay
+    /// that was just started also expects the hosts of rooms it no longer knows.
     std::uint32_t orphan_ms = 60'000;
 };
 
 class RelayServer {
 public:
     /// `transport`: a listening end (secure_listen over enet_listen, or a test's).
-    explicit RelayServer(std::unique_ptr<Transport> transport, const RelayLimits& limits = {});
+    /// `secret`: with the same one a restarted relay gives hosts their rooms back; without, with a
+    /// random one, it does not know them.
+    explicit RelayServer(std::unique_ptr<Transport> transport, const RelayLimits& limits = {},
+                         const std::optional<SecretKey>& secret = std::nullopt);
     ~RelayServer();
     RelayServer(const RelayServer&) = delete;
     RelayServer& operator=(const RelayServer&) = delete;

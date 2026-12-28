@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGINT, stop);
     std::signal(SIGTERM, stop);
-    net::RelayServer relay(net::secure_listen(std::move(listen).value(), *secret), options->limits);
+    net::RelayServer relay(net::secure_listen(std::move(listen).value(), *secret), options->limits, *secret);
     std::printf("relay: ready; games connect to\n%s\n",
                 net::format_relay_address({options->name, options->port, net::public_key(*secret)}).c_str());
     std::fflush(stdout);
