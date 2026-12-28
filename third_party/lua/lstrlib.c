@@ -24,6 +24,7 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "charge.h"  /* annokit */
 
 
 /*
@@ -361,12 +362,24 @@ typedef struct MatchState {
   const char *p_end;  /* end ('\0') of pattern */
   lua_State *L;
   int matchdepth;  /* control for recursive depth (to avoid C stack overflow) */
+  size_t work;  /* annokit: steps not yet charged */
   unsigned char level;  /* total number of captures (finished or unfinished) */
   struct {
     const char *init;
     ptrdiff_t len;
   } capture[LUA_MAXCAPTURES];
 } MatchState;
+
+
+/* annokit: a pattern can take steps without end, so they count as instructions */
+static void step (MatchState *ms, size_t work) {
+  ms->work += work;
+  if (l_unlikely(ms->work >= 100)) {
+    work = ms->work;
+    ms->work = 0;
+    annokit_charge(ms->L, work);
+  }
+}
 
 
 /* recursive function */
@@ -469,6 +482,7 @@ static int matchbracketclass (int c, const char *p, const char *ec) {
 
 static int singlematch (MatchState *ms, const char *s, const char *p,
                         const char *ep) {
+  step(ms, ep - p);  /* annokit */
   if (s >= ms->src_end)
     return 0;
   else {
@@ -489,15 +503,18 @@ static const char *matchbalance (MatchState *ms, const char *s,
     luaL_error(ms->L, "malformed pattern (missing arguments to '%%b')");
   if (*s != *p) return NULL;
   else {
+    const char *start = s;  /* annokit */
     int b = *p;
     int e = *(p+1);
     int cont = 1;
     while (++s < ms->src_end) {
       if (*s == e) {
-        if (--cont == 0) return s+1;
+        if (--cont == 0) break;  /* annokit: was return s+1 */
       }
       else if (*s == b) cont++;
     }
+    step(ms, s - start);  /* annokit */
+    if (cont == 0) return s+1;  /* annokit */
   }
   return NULL;  /* string ends out of balance */
 }
@@ -560,6 +577,8 @@ static const char *match_capture (MatchState *ms, const char *s, int l) {
   size_t len;
   l = check_capture(ms, l);
   len = ms->capture[l].len;
+  if (len <= (size_t)(ms->src_end-s))
+    step(ms, len / ANNOKIT_BYTES_PER_WORK);  /* annokit */
   if ((size_t)(ms->src_end-s) >= len &&
       memcmp(ms->capture[l].init, s, len) == 0)
     return s+len;
@@ -570,6 +589,7 @@ static const char *match_capture (MatchState *ms, const char *s, int l) {
 static const char *match (MatchState *ms, const char *s, const char *p) {
   if (l_unlikely(ms->matchdepth-- == 0))
     luaL_error(ms->L, "pattern too complex");
+  step(ms, 1);  /* annokit */
   init: /* using goto to optimize tail recursion */
   if (p != ms->p_end) {  /* end of pattern? */
     switch (*p) {
@@ -605,6 +625,7 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
             if (l_unlikely(*p != '['))
               luaL_error(ms->L, "missing '[' after '%%f' in pattern");
             ep = classend(ms, p);  /* points to what is next */
+            step(ms, 2 * (ep - p));  /* annokit */
             previous = (s == ms->src_init) ? '\0' : *(s - 1);
             if (!matchbracketclass(uchar(previous), p, ep - 1) &&
                matchbracketclass(uchar(*s), p, ep - 1)) {
@@ -670,7 +691,7 @@ static const char *match (MatchState *ms, const char *s, const char *p) {
 
 
 
-static const char *lmemfind (const char *s1, size_t l1,
+static const char *lmemfind (lua_State *L, const char *s1, size_t l1,
                                const char *s2, size_t l2) {
   if (l2 == 0) return s1;  /* empty strings are everywhere */
   else if (l2 > l1) return NULL;  /* avoids a negative 'l1' */
@@ -678,8 +699,10 @@ static const char *lmemfind (const char *s1, size_t l1,
     const char *init;  /* to search for a '*s2' inside 's1' */
     l2--;  /* 1st char will be checked by 'memchr' */
     l1 = l1-l2;  /* 's2' cannot be found after that */
+    annokit_charge(L, l1 / ANNOKIT_BYTES_PER_WORK);  /* annokit */
     while (l1 > 0 && (init = (const char *)memchr(s1, *s2, l1)) != NULL) {
       init++;   /* 1st char is already checked */
+      annokit_charge(L, 1 + l2 / ANNOKIT_BYTES_PER_WORK);  /* annokit */
       if (memcmp(init, s2+1, l2) == 0)
         return init-1;
       else {  /* correct 'l1' and 's1' to try again */
@@ -758,6 +781,7 @@ static void prepstate (MatchState *ms, lua_State *L,
                        const char *s, size_t ls, const char *p, size_t lp) {
   ms->L = L;
   ms->matchdepth = MAXCCALLS;
+  ms->work = 0;  /* annokit */
   ms->src_init = s;
   ms->src_end = s + ls;
   ms->p_end = p + lp;
@@ -779,10 +803,11 @@ static int str_find_aux (lua_State *L, int find) {
     luaL_pushfail(L);  /* cannot find anything */
     return 1;
   }
+  annokit_charge(L, lp / ANNOKIT_BYTES_PER_WORK);  /* annokit */
   /* explicit request or no special characters? */
   if (find && (lua_toboolean(L, 4) || nospecials(p, lp))) {
     /* do a plain search */
-    const char *s2 = lmemfind(s + init, ls - init, p, lp);
+    const char *s2 = lmemfind(L, s + init, ls - init, p, lp);
     if (s2) {
       lua_pushinteger(L, (s2 - s) + 1);
       lua_pushinteger(L, (s2 - s) + lp);

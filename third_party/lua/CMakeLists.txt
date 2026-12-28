@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 #
-# Lua 5.4.8 (https://www.lua.org, sources from https://github.com/lua/lua tag v5.4.8, unchanged): the
+# Lua 5.4.8 (https://www.lua.org, sources from https://github.com/lua/lua tag v5.4.8): the
 # language of mod scripts (engine/script, docs/modding/scripts.md). Only the core and the libraries
 # a sandboxed script may use: no io, os, package and debug libraries and no stand-alone interpreter.
 # Some files are built through one of ours that includes them, so that scripts give the same results on
 # every computer: lstate_fixed_seed.c (string hashes), ltablib_fixed_pivot.c (table.sort) and
 # *_own_math.c (own_math.c in place of the C library's sin, exp, log and pow).
+# lstring.c, lstrlib.c and lvm.c are changed where a comment says "annokit": the work of patterns and
+# long strings counts towards the limit on instructions (charge.h).
 
 enable_language(C)
 
