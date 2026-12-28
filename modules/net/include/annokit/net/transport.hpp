@@ -51,6 +51,9 @@ public:
     [[nodiscard]] virtual std::uint32_t round_trip_ms(LinkId link) const = 0;
     /// The other side's address as this end sees it (IPv4 in dots), empty if the transport has none.
     [[nodiscard]] virtual std::string address(LinkId /*link*/) const { return {}; }
+    /// (Host) Who carries the game on if this end goes, 0 for nobody. Only a transport through a
+    /// server needs to know (relay.hpp).
+    virtual void name_successor(LinkId /*link*/) {}
 };
 
 }  // namespace annokit::net

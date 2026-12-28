@@ -40,6 +40,7 @@ endif()
 
 option(ANNOKIT_BUILD_TESTS "Build the tests of annokit" ${PROJECT_IS_TOP_LEVEL})
 option(ANNOKIT_BUILD_PLATFORM "Build the SDL3 platform module (window, audio device)" OFF)
+option(ANNOKIT_BUILD_RELAY "Build the relay server for games over the internet" ${PROJECT_IS_TOP_LEVEL})
 option(ANNOKIT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 # zlib for compressed streams and PNG; without it, compress.hpp reports Unsupported.
@@ -54,6 +55,10 @@ add_subdirectory(third_party/dav1d)
 add_subdirectory(third_party/opus)
 add_subdirectory(third_party/monocypher)
 add_subdirectory(modules)
+
+if(ANNOKIT_BUILD_RELAY)
+    add_subdirectory(programs/relay)
+endif()
 
 if(ANNOKIT_BUILD_TESTS)
     enable_testing()
