@@ -8,8 +8,10 @@ add_executable(annokit_tests
     unit/test_enet.cpp
     unit/test_loopback.cpp
     unit/test_random.cpp
+    unit/test_relay.cpp
     unit/test_resource_archive.cpp
     unit/test_script_sandbox.cpp
+    unit/test_secure_transport.cpp
     unit/test_update.cpp
     unit/test_wav_mixer.cpp
     unit/test_webm.cpp

@@ -4,7 +4,7 @@
 #
 #   core      (nothing)
 #   audio     -> core            video  -> audio, core
-#   net       -> core (+ ENet)   script -> core (+ Lua)
+#   net       -> core (+ ENet, Monocypher)   script -> core (+ Lua)
 #   update    -> core (+ Monocypher, WinHTTP or libcurl at run time)
 #   platform  -> core (+ SDL3), only with ANNOKIT_BUILD_PLATFORM
 #

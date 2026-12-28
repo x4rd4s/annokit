@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "address_proof.hpp"
 #include "enet_library.hpp"
 
 namespace annokit::net {
@@ -33,6 +35,10 @@ constexpr std::size_t kChannels = 1;
 constexpr std::size_t kMaxPacket = kMaxPacketBytes;
 /// Connections from one address at most (ENet's default is 4095): a few computers behind one router.
 constexpr std::size_t kDuplicatePeers = 8;
+/// ... to a server that wants AddressProof: there whole streets may share an address.
+constexpr std::size_t kProvenDuplicatePeers = 32;
+/// Packets of one such computer that wait for an earlier, lost one: room for a window of them.
+constexpr std::size_t kProvenWaiting = std::size_t{512} << 10;
 constexpr enet_uint32 kTimeoutMinMs = 5000;
 constexpr enet_uint32 kTimeoutMaxMs = 15000;
 
@@ -72,22 +78,36 @@ public:
     EnetTransport(const EnetTransport&) = delete;
     EnetTransport& operator=(const EnetTransport&) = delete;
 
-    /// The link of a connection being made (a computer's end). Before start().
-    void expect(ENetPeer* peer) { add(peer); }
+    /// Whoever sends to this end has to prove its address. Before start().
+    void ask_proof() {
+        m_proof_server.emplace();
+        m_host->intercept = &intercept;
+    }
+
+    /// Connects to `to` (a computer's end), after proving its address if `proof`.
+    void connect_to(const ENetAddress& to, bool proof) {
+        const std::lock_guard lock(m_mutex);
+        if (proof) {
+            m_proof_client.emplace(to);
+            m_host->intercept = &intercept;
+        } else {
+            connect_now(to);
+        }
+    }
 
     /// `name`: the host to connect to, which has to be looked up first; that can take seconds.
-    void start(const std::string& name = {}, std::uint16_t port = 0) {
+    void start(const std::string& name = {}, std::uint16_t port = 0, bool proof = false) {
         try {
-            m_thread = std::thread([this, name, port] {
+            m_thread = std::thread([this, name, port, proof] {
                 if (!name.empty()) {
-                    look_up(name, port);
+                    look_up(name, port, proof);
                 }
                 pump();
             });
         } catch (const std::system_error&) {
             m_stop = true;  // no thread: poll() does it all
             if (!name.empty()) {
-                look_up(name, port);
+                look_up(name, port, proof);
             }
         }
     }
@@ -153,14 +173,48 @@ private:
     };
 
     /// Connects to the host called `name`; unknown, the link is reported as broken.
-    void look_up(const std::string& name, std::uint16_t port) {
+    void look_up(const std::string& name, std::uint16_t port, bool proof) {
         ENetAddress to{};
         const bool known = enet_address_set_host(&to, name.c_str()) == 0;  // not under the lock: it waits
         to.port = port;
+        if (known) {
+            connect_to(to, proof);
+            return;
+        }
         const std::lock_guard lock(m_mutex);
-        ENetPeer* peer = known ? enet_host_connect(m_host, &to, kChannels, 0) : nullptr;
-        if (peer != nullptr) {
+        m_inbox.push_back({TransportEvent::Kind::Disconnected, m_next, {}});
+    }
+
+    /// Under the lock.
+    void connect_now(const ENetAddress& to) {
+        if (ENetPeer* peer = enet_host_connect(m_host, &to, kChannels, 0); peer != nullptr) {
             add(peer);
+        } else {
+            m_inbox.push_back({TransportEvent::Kind::Disconnected, m_next, {}});
+        }
+    }
+
+    /// The transport whose host is being served on this thread: ENet's callback has no room for it.
+    static EnetTransport*& served() {
+        thread_local EnetTransport* transport = nullptr;
+        return transport;
+    }
+    static int ENET_CALLBACK intercept(ENetHost* host, ENetEvent* /*event*/) {
+        EnetTransport& t = *served();
+        const std::span<const std::uint8_t> packet(host->receivedData, host->receivedDataLength);
+        const bool admitted = t.m_proof_server ? t.m_proof_server->admit(host, host->receivedAddress, packet)
+                                               : t.m_proof_client->admit(host, host->receivedAddress, packet);
+        return admitted ? 0 : 1;
+    }
+    /// (A computer's end) Asks the server for its proof, then connects.
+    void prove() {
+        const auto state = m_proof_client->update(m_host);
+        if (m_connecting || state == detail::ProofClient::State::Asking) {
+            return;
+        }
+        m_connecting = true;
+        if (state == detail::ProofClient::State::Proven) {
+            connect_now(m_proof_client->server());
         } else {
             m_inbox.push_back({TransportEvent::Kind::Disconnected, m_next, {}});
         }
@@ -184,6 +238,10 @@ private:
 
     /// What came in goes to m_inbox, what waits goes to ENet. Under the lock, like everything below.
     void service() {
+        served() = this;
+        if (m_proof_client) {
+            prove();
+        }
         ENetEvent e;
         while (enet_host_service(m_host, &e, 0) > 0) {
             switch (e.type) {
@@ -286,6 +344,9 @@ private:
     std::unordered_map<LinkId, std::size_t> m_in_flight;
     std::vector<TransportEvent> m_inbox;  ///< for the next poll()
     std::size_t m_inbox_bytes = 0;
+    std::optional<detail::ProofServer> m_proof_server;
+    std::optional<detail::ProofClient> m_proof_client;
+    bool m_connecting = false;   ///< the proof is over, one way or the other
     mutable std::mutex m_mutex;  ///< all of the above and ENet's host
     std::atomic<bool> m_stop{false};
     std::thread m_thread;
@@ -299,9 +360,16 @@ ENetAddress bind_address(Reach reach, std::uint16_t port) noexcept {
     return address;
 }
 
+/// The same on both ends.
+void limit_packets(ENetHost* host, AddressProof proof) noexcept {
+    host->maximumPacketSize = proof == AddressProof::Required ? kMaxProvenPacketBytes : kMaxPacket;
+    host->maximumWaitingData = proof == AddressProof::Required ? kProvenWaiting : kMaxPacket;
+}
+
 }  // namespace
 
-core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers, Reach reach) {
+core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::size_t max_computers, Reach reach,
+                                                     AddressProof proof) {
     if (!EnetLibrary::acquire()) {
         return core::make_error(core::ErrorCode::PlatformError, "ENet could not be initialised");
     }
@@ -312,15 +380,18 @@ core::Result<std::unique_ptr<Transport>> enet_listen(std::uint16_t port, std::si
         return core::make_error(core::ErrorCode::PlatformError,
                                 "cannot listen on UDP port " + std::to_string(port) + " (in use?)");
     }
-    host->maximumPacketSize = kMaxPacket;
-    host->maximumWaitingData = kMaxPacket;
-    host->duplicatePeers = kDuplicatePeers;
+    limit_packets(host, proof);
+    host->duplicatePeers = proof == AddressProof::Required ? kProvenDuplicatePeers : kDuplicatePeers;
     auto transport = std::make_unique<EnetTransport>(host, false);
+    if (proof == AddressProof::Required) {
+        transport->ask_proof();
+    }
     transport->start();
     return std::unique_ptr<Transport>(std::move(transport));
 }
 
-core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port, Reach reach) {
+core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address, std::uint16_t port, Reach reach,
+                                                      AddressProof proof) {
     if (!EnetLibrary::acquire()) {
         return core::make_error(core::ErrorCode::PlatformError, "ENet could not be initialised");
     }
@@ -334,22 +405,15 @@ core::Result<std::unique_ptr<Transport>> enet_connect(const std::string& address
         EnetLibrary::release();
         return core::make_error(core::ErrorCode::PlatformError, "cannot open a UDP socket");
     }
-    host->maximumPacketSize = kMaxPacket;  // the same on both ends
-    host->maximumWaitingData = kMaxPacket;
-    if (!number) {
-        auto transport = std::make_unique<EnetTransport>(host, true);
-        transport->start(address, port);
-        return std::unique_ptr<Transport>(std::move(transport));
-    }
-    ENetPeer* peer = enet_host_connect(host, &to, kChannels, 0);
-    if (peer == nullptr) {
-        enet_host_destroy(host);
-        EnetLibrary::release();
-        return core::make_error(core::ErrorCode::PlatformError, "cannot connect to " + address);
-    }
+    limit_packets(host, proof);
     auto transport = std::make_unique<EnetTransport>(host, true);
-    transport->expect(peer);
-    transport->start();
+    const bool required = proof == AddressProof::Required;
+    if (number) {
+        transport->connect_to(to, required);
+        transport->start();
+    } else {
+        transport->start(address, port, required);
+    }
     return std::unique_ptr<Transport>(std::move(transport));
 }
 
