@@ -225,11 +225,15 @@ private:
             // Not under the lock: the socket stays the same for as long as the host lives.
             enet_uint32 wait = ENET_SOCKET_WAIT_RECEIVE;
             const bool ready = enet_socket_wait(m_host->socket, &wait, kPumpMs) == 0;
-            const std::unique_lock lock(m_mutex);
-            const bool full = m_inbox_bytes > kMaxInbox;
-            if (!full) {
-                service();
+            bool full = false;
+            {
+                const std::lock_guard lock(m_mutex);
+                full = m_inbox_bytes > kMaxInbox;
+                if (!full) {
+                    service();
+                }
             }
+            // Not under the lock either: poll(), which empties a full inbox, would hardly ever get it.
             if (!ready || full) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(kPumpMs));
             }
