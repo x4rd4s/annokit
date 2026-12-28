@@ -271,6 +271,7 @@ TEST_CASE("relay: when the host leaves, only its successor can take the room") {
     w.host(early);
     w.run();
     CHECK(early.room->failure == net::RelayFailure::HostThere);
+    CHECK(!early.room->open);  // though it knows the code
     early.transport.reset();
 
     host.transport.reset();
@@ -291,6 +292,7 @@ TEST_CASE("relay: when the host leaves, only its successor can take the room") {
     w.host(next);
     w.run();
     CHECK(next.room->failure == net::RelayFailure::None);
+    CHECK(next.room->open);
     End back;
     w.join(back, host.room->code);
     w.run();
@@ -319,10 +321,12 @@ TEST_CASE("relay: a host whose connection broke gets back into its room by itsel
     w.run();
     CHECK(host.count(Kind::Disconnected) == 1);
     CHECK(a.count(Kind::Disconnected) == 1);
+    CHECK(!host.room->open);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     w.run();
     CHECK(host.room->failure == net::RelayFailure::None);
     CHECK(host.room->code == code);
+    CHECK(host.room->open);
     End again;
     w.join(again, code);
     w.run();

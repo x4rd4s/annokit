@@ -35,6 +35,7 @@ public:
     RelayTransport(RelayConnector connect, std::shared_ptr<RelayRoom> room, bool hosts)
         : m_connect(std::move(connect)), m_room(std::move(room)), m_hosts(hosts) {
         m_room->failure = RelayFailure::None;
+        m_room->open = false;
         m_inner = m_connect();
     }
 
@@ -169,6 +170,7 @@ private:
     void lost(std::vector<TransportEvent>& events) {
         m_inner.reset();
         m_in_room = false;
+        m_room->open = false;
         for (const auto& [id, link] : m_links) {
             if (!link.closing) {
                 events.push_back({TransportEvent::Kind::Disconnected, id, {}});
@@ -218,6 +220,7 @@ private:
             m_room->code = *parsed;
             std::copy(ticket->begin(), ticket->end(), m_room->ticket.begin());
             m_room->failure = RelayFailure::None;
+            m_room->open = true;
             m_in_room = true;
             if (!m_hosts) {
                 m_links[0].round_trip_ms = m_inner->round_trip_ms(0);

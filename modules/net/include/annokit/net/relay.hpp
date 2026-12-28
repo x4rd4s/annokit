@@ -43,6 +43,7 @@ struct RelayRoom {
     std::string code;                       ///< kRoomCodeLength characters; empty until the room is open
     std::array<std::uint8_t, 16> ticket{};  ///< proves to the relay who this computer is in the room
     RelayFailure failure = RelayFailure::None;
+    bool open = false;  ///< the relay has let this computer in, and the connection stands
 };
 
 /// Makes a new connection to the relay (its one link is 0); null if that is not possible.
