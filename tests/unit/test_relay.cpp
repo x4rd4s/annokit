@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -49,11 +50,25 @@ struct End {
 struct World {
     net::LoopbackNetwork network;
     std::uint64_t now = 0;
-    net::RelayServer relay;
+    net::RelayLimits limits;
+    net::SecretKey secret = net::make_secret_key();
+    std::optional<net::RelayServer> relay;
     std::vector<End*> ends;
 
-    explicit World(const net::RelayLimits& limits = {}, std::uint32_t latency = 0)
-        : network(latency), relay(network.listen(), limits) {}
+    explicit World(const net::RelayLimits& l = {}, std::uint32_t latency = 0) : network(latency), limits(l) {
+        relay.emplace(network.listen(), limits, secret);
+    }
+
+    /// The program ends and is started again, with the same key.
+    void restart() {
+        relay.reset();
+        relay.emplace(network.listen(), limits, secret);
+    }
+    /// Past the minute in which a relay that was just started expects hosts of before.
+    void settle() {
+        step();
+        step(net::RelayLimits{}.orphan_ms);
+    }
 
     net::RelayConnector connector(End& end) {
         return [this, &end] {
@@ -74,7 +89,7 @@ struct World {
     void step(std::uint32_t ms = 1) {
         now += ms;
         network.advance(ms);
-        relay.update(now);
+        relay->update(now);
         for (End* e : ends) {
             if (e->transport) {
                 e->transport->poll(e->events);
@@ -163,8 +178,8 @@ TEST_CASE("relay: a host and its members talk, members come and go") {
     CHECK(b.received().back() == bytes("bye"));
     CHECK(b.events.back().kind == Kind::Disconnected);
     CHECK(host.count(Kind::Disconnected) == 1);  // none for a link closed here
-    CHECK(w.relay.counts().computers == 1);
-    CHECK(w.relay.counts().broke_rules == 0);
+    CHECK(w.relay->counts().computers == 1);
+    CHECK(w.relay->counts().broke_rules == 0);
 }
 
 TEST_CASE("relay: large messages arrive whole, and small ones to others do not wait for them") {
@@ -189,7 +204,7 @@ TEST_CASE("relay: large messages arrive whole, and small ones to others do not w
     CHECK(a.received().empty());
     w.run(3000);
     CHECK(a.received() == large);
-    CHECK(w.relay.counts().broke_rules == 0);
+    CHECK(w.relay->counts().broke_rules == 0);
 }
 
 TEST_CASE("relay: a room passes on no more than its limit") {
@@ -204,8 +219,8 @@ TEST_CASE("relay: a room passes on no more than its limit") {
     w.run();
     host.transport->send(host.events.at(0).link, Bytes(1'000'000));
     w.run(5000);
-    CHECK(w.relay.counts().bytes < 5 * 100'000 + 400'000);
-    CHECK(w.relay.counts().bytes > 400'000);
+    CHECK(w.relay->counts().bytes < 5 * 100'000 + 400'000);
+    CHECK(w.relay->counts().bytes > 400'000);
     w.run(6000);
     CHECK(a.received().size() == 1);
 }
@@ -216,6 +231,7 @@ TEST_CASE("relay: wrong codes are refused, and too many of them for a while") {
     w.host(host);
     w.run();
     End lost;
+    w.settle();
     w.join(lost, "00000000");
     w.run();
     CHECK(lost.room->failure == net::RelayFailure::NoRoom);
@@ -224,6 +240,7 @@ TEST_CASE("relay: wrong codes are refused, and too many of them for a while") {
     net::RelayLimits strict;
     strict.attempts_per_minute = 0;
     World s(strict);
+    s.settle();
     End guess;
     s.join(guess, "00000000");
     s.run();
@@ -333,6 +350,104 @@ TEST_CASE("relay: a host whose connection broke gets back into its room by itsel
     CHECK(host.count(Kind::Connected) == 2);
 }
 
+TEST_CASE("relay: a restarted relay gives a host its room back") {
+    World w(generous());
+    End host;
+    End a;
+    w.host(host);
+    w.run();
+    w.join(a, host.room->code);
+    w.run();
+    REQUIRE(host.count(Kind::Connected) == 1);
+    const std::string tag = host.transport->address(host.events.at(0).link);
+    CHECK(!tag.empty());
+    const std::string code = host.room->code;
+
+    w.restart();
+    w.run();
+    CHECK(host.count(Kind::Disconnected) == 1);
+    CHECK(a.count(Kind::Disconnected) == 1);
+    // Ahead of the host: it may still come.
+    End early;
+    w.join(early, code);
+    w.run();
+    CHECK(early.room->failure == net::RelayFailure::NoHost);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    w.run();
+    CHECK(host.room->open);
+    CHECK(host.room->code == code);
+    End again;
+    w.join(again, code);
+    w.run();
+    REQUIRE(host.count(Kind::Connected) == 2);
+    again.transport->send(0, bytes("still here"));
+    w.run();
+    CHECK(host.received() == std::vector<Bytes>{bytes("still here")});
+
+    // Another relay, or one with a new key, does not take the ticket.
+    w.secret = net::make_secret_key();
+    w.restart();
+    w.run();
+    End stranger;
+    *stranger.room = *host.room;
+    w.host(stranger);
+    w.run();
+    CHECK(stranger.room->failure == net::RelayFailure::NoRoom);
+}
+
+TEST_CASE("relay: after a restart the later host gets the room, whoever comes first") {
+    World w(generous());
+    End host;
+    End a;
+    w.host(host);
+    w.run();
+    w.join(a, host.room->code);
+    w.run();
+    host.transport->name_successor(host.events.at(0).link);
+    host.transport->flush();
+    w.run();
+    host.transport.reset();
+    w.run();
+    End next;
+    *next.room = *a.room;
+    w.host(next);
+    w.run();
+    REQUIRE(next.room->open);
+    next.transport.reset();
+
+    w.restart();
+    // A member's ticket, also a successor's, is not a host's.
+    End member;
+    *member.room = *a.room;
+    w.host(member);
+    w.run();
+    CHECK(member.room->failure == net::RelayFailure::NoRoom);
+    End old;
+    *old.room = *host.room;
+    w.host(old);
+    w.run();
+    CHECK(old.room->open);
+    End later;
+    *later.room = *next.room;
+    w.host(later);
+    w.run();
+    CHECK(later.room->open);
+    CHECK(!old.room->open);
+    old.transport.reset();
+    End again;
+    *again.room = *host.room;
+    w.host(again);
+    w.run();
+    CHECK(again.room->failure == net::RelayFailure::NoRoom);
+    // A generation made up does not help.
+    End forged;
+    *forged.room = *host.room;
+    forged.room->ticket[0] = 9;
+    w.host(forged);
+    w.run();
+    CHECK(forged.room->failure == net::RelayFailure::NoRoom);
+}
+
 TEST_CASE("relay: a room nobody takes over is forgotten, and who says nothing is hung up on") {
     World w(generous());
     End host;
@@ -341,13 +456,13 @@ TEST_CASE("relay: a room nobody takes over is forgotten, and who says nothing is
     auto silent = w.network.connect();
     host.transport.reset();
     w.run();
-    CHECK(w.relay.counts().rooms == 1);
-    CHECK(w.relay.counts().computers == 1);
+    CHECK(w.relay->counts().rooms == 1);
+    CHECK(w.relay->counts().computers == 1);
     for (int i = 0; i < 70; ++i) {
         w.step(1000);
     }
-    CHECK(w.relay.counts().rooms == 0);
-    CHECK(w.relay.counts().computers == 0);
+    CHECK(w.relay->counts().rooms == 0);
+    CHECK(w.relay->counts().computers == 0);
 }
 
 TEST_CASE("relay: who breaks the rules is hung up on, and hurts nobody else") {
@@ -393,10 +508,10 @@ TEST_CASE("relay: who breaks the rules is hung up on, and hurts nobody else") {
     for (int i = 0; i < 100; ++i) {
         flood->send(0, piece);
     }
-    const auto before = w.relay.counts();
+    const auto before = w.relay->counts();
     w.step();
-    CHECK(w.relay.counts().broke_rules == before.broke_rules + 1);
-    CHECK(w.relay.counts().bytes - before.bytes <= 128U << 10);
+    CHECK(w.relay->counts().broke_rules == before.broke_rules + 1);
+    CHECK(w.relay->counts().bytes - before.bytes <= 128U << 10);
 
     good.transport->send(0, bytes("still here"));
     w.run();

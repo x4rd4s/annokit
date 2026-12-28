@@ -34,7 +34,6 @@ class RelayTransport final : public Transport {
 public:
     RelayTransport(RelayConnector connect, std::shared_ptr<RelayRoom> room, bool hosts)
         : m_connect(std::move(connect)), m_room(std::move(room)), m_hosts(hosts) {
-        m_room->failure = RelayFailure::None;
         m_room->open = false;
         m_inner = m_connect();
     }

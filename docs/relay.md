@@ -55,9 +55,15 @@ direction, take about a tenth of a processor core and 7 MB of memory.
 | Relay protocol (`src/relay_protocol.hpp`) | Rooms, pieces of messages, flow control |
 
 **Rooms.** The host opens a room and gets its code of 8 characters (40 random bits), which the others
-join with. Everyone also gets a random ticket of 128 bits. The host names a successor; once the host
-is gone, that member's ticket, or the host's own, takes the room over under the same code. A room
-without a host is kept for a minute.
+join with. Everyone also gets a ticket of 128 bits. The host names a successor; once the host is gone,
+that member's ticket, or the host's own, takes the room over under the same code. A room without a
+host is kept for a minute.
+
+**Restart.** A member's ticket is random. A host's holds how often the room changed hands and 96 bits
+that only the relay's key can make from that and the code. So a relay started again with the same key
+file knows the host of a room without having stored any: the host comes back by itself, and the others
+join again with the code. For its first minute the relay answers unknown codes with "the host is
+away". Should an earlier host come back first, the later one still gets the room.
 
 **Flow control.** Between the host and one member at most 128 KiB are on their way in each direction.
 Larger messages travel in pieces of 8 KiB, and all large messages of a computer together stay within
@@ -75,8 +81,8 @@ What an attacker might want, and what stands against it. "Tested" names tests in
 | Using the relay to flood others under a false address | It answers an unproven address with 24 bytes to its 64, once per packet |
 | Filling the relay's places from false addresses | Nothing is stored before the address is proven, and ENet does not see the packet (tested) |
 | Filling them from real addresses | 32 connections, 4 rooms and 20 new rooms or wrong codes per minute for each address; 10 s to say what one wants. Many real addresses at once still can: that takes the provider's protection |
-| Guessing codes | 2^40 codes, 20 wrong ones per minute and address; a game's own password comes on top |
-| Taking over a room | Only with the ticket of the host or its named successor (tested) |
+| Guessing codes | 2^40 codes, 20 wrong ones per minute and address (not counted in the minute after a start); a game's own password comes on top |
+| Taking over a room | Only with the ticket of the host or its named successor; an earlier host's is void, also after a restart once the later host is back (tested) |
 | Exhausting memory | Windows of 128 KiB, checked by the relay; limits for rooms, members, packets and waiting data (tested) |
 | Using up the server's traffic | 4 MiB/s per room; the provider's limits beyond that |
 | Malformed messages to the relay or to a game | Bounded readers; who sends nonsense is hung up on (tested with random data under the sanitizers) |
@@ -90,4 +96,5 @@ Known limits:
   port can break it, not read or change it; the game then connects again.
 - Anybody who knows the relay's address may open rooms. A public relay needs admission by tickets of
   a lobby service, which this one does not have yet.
-- A restarted relay has forgotten its rooms: running games lose their connection.
+- A restart breaks every connection for a moment. A game whose host is gone too by then cannot be
+  carried on under its code: only a host's ticket outlives the relay, not the successor's.
