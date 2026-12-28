@@ -23,7 +23,10 @@ namespace annokit::script {
 
 struct Limits {
     std::size_t memory_bytes = std::size_t{32} * 1024 * 1024;  ///< everything the state holds
-    std::uint64_t instructions = 10'000'000;                   ///< per run() or call()
+    /// Per run() or call(). Work inside a library function counts too: the steps of a pattern, the
+    /// elements a table function goes through, and 16 bytes of a string as one. Only looking up a long
+    /// string as a key does not.
+    std::uint64_t instructions = 10'000'000;
 };
 
 struct Table;
@@ -96,7 +99,7 @@ public:
     void limit_instructions(std::uint64_t most) noexcept;
     /// Bytes the state holds now.
     [[nodiscard]] std::size_t memory_used() const noexcept;
-    /// Instructions the last run() or call() executed, counted in steps of kInstructionStep.
+    /// Instructions the last run() or call() executed (the script's own in steps of kInstructionStep).
     [[nodiscard]] std::uint64_t instructions_used() const noexcept;
 
     /// How often the instruction limit is checked.

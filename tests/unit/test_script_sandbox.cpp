@@ -316,3 +316,65 @@ TEST_CASE("script: the game can share out one allowance of instructions over sev
     sandbox.limit_instructions(1'000'000);
     CHECK(sandbox.call("work").ok());
 }
+
+TEST_CASE("script: work inside a single library function counts towards the instruction limit") {
+    script::Limits limits;
+    limits.instructions = 1'000'000;
+    script::Sandbox sandbox(limits);
+    REQUIRE(sandbox
+                .run("setup",
+                     "text = ('a'):rep(100000)\n"
+                     "other = ('a'):rep(99999) .. 'a'\n"
+                     "list = {} for i = 1, 1000 do list[i] = 'x' end\n"
+                     "endless = setmetatable({}, {__len = function() return math.maxinteger - 1 end})")
+                .ok());
+    for (const char* script : {
+             "string.find(text, ('a-'):rep(20) .. 'b')",      // patterns that try everything
+             "string.match(text, '.-.-.-.-b')",               //
+             "string.gsub(text, '%bab', '')",                 //
+             "string.find(text, '(a*)%1b')",                  //
+             "for m in string.gmatch(text, 'a*a*b') do end",  //
+             "for i = 1, 1e6 do string.find(text, text .. 'b', 1, true) end",
+             "for i = 1, 1e6 do local s = text .. i end",                // long strings
+             "for i = 1, 1e6 do local s = text:upper() end",             //
+             "for i = 1, 1e6 do local s = text == other end",            //
+             "for i = 1, 1e6 do local s = text < other end",             //
+             "for i = 1, 1e6 do local s = utf8.len(text) end",           //
+             "table.move({}, 1, math.maxinteger - 1, 2)",                // lists
+             "table.insert(endless, 1, 1)",                              //
+             "table.remove(endless, 1)",                                 //
+             "for i = 1, 1e6 do table.concat(list) end",                 //
+             "for i = 1, 1e6 do table.sort(list) end",                   //
+             "while true do pcall(string.find, text, '.-.-.-.-b') end",  // caught, and still over
+         }) {
+        const std::string error = error_of(sandbox, script);
+        CHECK(contains(error, "ran too long"));
+    }
+    // What a script does every day costs little and gives what it did.
+    CHECK(text(sandbox, "function result() return ('k = v; x = y'):gsub('(%w+) = (%w+)', '%2 = %1') end") ==
+          "v = k; y = x");
+    CHECK(text(sandbox, "function result() return ('f(a(b)c)d'):match('%b()') end") == "(a(b)c)");
+    CHECK(text(sandbox,
+               "function result() local t = {1, 2, 3} table.insert(t, 1, 0) table.remove(t, 2)\n"
+               "return table.concat(t, ',') .. table.concat(t, '-', 2, 3) end") == "0,2,32-3");
+    CHECK(sandbox.instructions_used() <= 2 * script::Sandbox::kInstructionStep);
+    CHECK(contains(error_of(sandbox, "('x'):find(nil)"), "to 'find'"));  // errors still name the function
+}
+
+TEST_CASE("script: a table that holds others many times over is refused by the game's functions") {
+    script::Sandbox sandbox;
+    REQUIRE(sandbox
+                .add_function(
+                    "game", "take",
+                    [](std::span<const script::Value>) -> core::Result<script::Value> { return script::Value{true}; })
+                .ok());
+    CHECK(sandbox.run("few", "game.take({name = 'a', 1, 2, {3}})").ok());
+    CHECK(contains(error_of(sandbox,
+                            "local t = {1} for d = 1, 6 do local u = {} for i = 1, 4000 do u[i] = t end t = u end "
+                            "game.take(t)"),
+                   "too much was given"));
+    CHECK(contains(error_of(sandbox, "local s, t = ('a'):rep(1e6), {} for i = 1, 1000 do t[i] = s end game.take(t)"),
+                   "too much was given"));
+    CHECK(contains(error_of(sandbox, "local t = {} for i = 1, 1000 do t[i] = {[4096] = 1} end game.take(t)"),
+                   "too much was given"));
+}

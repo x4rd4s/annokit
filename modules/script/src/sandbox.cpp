@@ -12,6 +12,7 @@
 #include <utility>
 
 extern "C" {
+#include "charge.h"
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
@@ -37,6 +38,7 @@ struct Sandbox::State {
     lua_State* lua = nullptr;
     std::size_t used = 0;        ///< bytes allocated for the state
     std::uint64_t executed = 0;  ///< instructions of the current run() or call()
+    bool charging = false;       ///< a script runs: work inside Lua's C code counts too (charge)
     RandomSource random;
     PrintSink print;
     std::vector<HostFunction> functions;
@@ -45,6 +47,7 @@ struct Sandbox::State {
     std::vector<Value> host_args;
     Value host_result;
     std::string host_error;
+    std::size_t host_bytes = 0;  ///< memory of host_args so far
     std::string saved;
     std::vector<Key> keys;
 
@@ -93,15 +96,40 @@ void* allocate(void* data, void* block, std::size_t old_size, std::size_t new_si
     return moved;
 }
 
+[[noreturn]] void stop(lua_State* lua, State& state);
+
 // Count hook: adds up the instructions and stops a script that runs past its limit. After the limit
 // every further instruction fails too, so a pcall in the script cannot swallow the error and go on.
 void count_instructions(lua_State* lua, lua_Debug* /*debug*/) {
     State& state = state_of(lua);
     state.executed += static_cast<std::uint64_t>(lua_gethookcount(lua));
     if (state.executed > state.limits.instructions) {
-        lua_sethook(lua, count_instructions, LUA_MASKCOUNT, 1);
-        luaL_error(lua, "the script ran too long (more than %I instructions)",
-                   static_cast<lua_Integer>(state.limits.instructions));
+        stop(lua, state);
+    }
+}
+
+[[noreturn]] void stop(lua_State* lua, State& state) {
+    lua_sethook(lua, count_instructions, LUA_MASKCOUNT, 1);
+    state.charging = false;  // the message is a string as well
+    luaL_where(lua, 1);
+    lua_pushfstring(lua, "the script ran too long (more than %I instructions)",
+                    static_cast<lua_Integer>(state.limits.instructions));
+    lua_concat(lua, 2);
+    state.charging = true;
+    lua_error(lua);
+    std::abort();  // lua_error does not return
+}
+
+/// Counts work that a single instruction of the script causes (charge.h), as so many instructions.
+void charge(lua_State* lua, std::size_t work) {
+    State& state = state_of(lua);
+    if (!state.charging) {
+        return;
+    }
+    const std::uint64_t left = state.limits.instructions - std::min(state.executed, state.limits.instructions);
+    state.executed += std::min<std::uint64_t>(work, left + 1);
+    if (work > left) {
+        stop(lua, state);
     }
 }
 
@@ -246,8 +274,74 @@ bool formats_pointer(const char* format, std::size_t length) {
     return false;
 }
 
+/// Calls the library function in upvalue 1 in its own place, so that its errors still name it.
+int call_original(lua_State* lua) {
+    return lua_tocfunction(lua, lua_upvalueindex(1))(lua);
+}
+
+/// Counts the strings a function is given, for the few that read them without a string as result.
+void charge_strings(lua_State* lua) {
+    std::size_t bytes = 0;
+    for (int i = lua_gettop(lua); i > 0; --i) {
+        if (lua_type(lua, i) == LUA_TSTRING) {
+            bytes += lua_rawlen(lua, i);
+        }
+    }
+    charge(lua, bytes / ANNOKIT_BYTES_PER_WORK);
+}
+
+int counted_strings(lua_State* lua) {
+    charge_strings(lua);
+    return call_original(lua);
+}
+
+/// Counts the elements between two indices of the list in argument 1, by default all of it. The
+/// indices are the arguments `first` and `last`, where given.
+void charge_list(lua_State* lua, int first, int last) {
+    int given = 0;
+    const lua_Integer from = lua_tointegerx(lua, first, &given);
+    const lua_Integer begin = given != 0 ? from : 1;
+    lua_Integer end = lua_tointegerx(lua, last, &given);
+    if (given == 0) {
+        const int type = lua_type(lua, 1);  // a string may have been given the metamethods of a list
+        end = type == LUA_TTABLE || type == LUA_TSTRING ? luaL_len(lua, 1) : 0;
+    }
+    if (begin < end) {
+        charge(lua, static_cast<std::size_t>(static_cast<lua_Unsigned>(end) - static_cast<lua_Unsigned>(begin)));
+    }
+}
+
+/// table.insert at a position and table.remove from one move what lies behind it.
+int counted_insert(lua_State* lua) {
+    if (lua_gettop(lua) == 3) {
+        charge_list(lua, 2, 4);
+    }
+    return call_original(lua);
+}
+
+int counted_remove(lua_State* lua) {
+    if (lua_gettop(lua) >= 2) {
+        lua_settop(lua, 2);
+        charge_list(lua, 2, 3);
+    }
+    return call_original(lua);
+}
+
+/// table.move and table.unpack: from argument 2 to argument 3.
+int counted_range(lua_State* lua) {
+    charge_list(lua, 2, 3);
+    return call_original(lua);
+}
+
+/// table.concat, from argument 3 to argument 4, and table.sort, which has none of them.
+int counted_list(lua_State* lua) {
+    charge_list(lua, 3, 4);
+    return call_original(lua);
+}
+
 // string.format without addresses: no %p, and tables and functions print as their type name.
 int safe_format(lua_State* lua) {
+    charge_strings(lua);
     std::size_t length = 0;
     const char* format = luaL_checklstring(lua, 1, &length);
     if (formats_pointer(format, length)) {
@@ -512,6 +606,7 @@ int open_libraries(lua_State* lua) {
     lua_pushcfunction(lua, safe_tostring);
     lua_setfield(lua, -2, "tostring");
     wrap_field(lua, "setmetatable", safe_setmetatable);
+    wrap_field(lua, "tonumber", counted_strings);
     lua_pushcfunction(lua, safe_pairs);
     lua_setfield(lua, -2, "pairs");
     lua_pushcfunction(lua, safe_next);
@@ -520,6 +615,20 @@ int open_libraries(lua_State* lua) {
     lua_getfield(lua, -1, LUA_STRLIBNAME);
     remove_fields(lua, {"dump"});
     wrap_field(lua, "format", safe_format);
+    lua_pop(lua, 1);
+
+    lua_getfield(lua, -1, LUA_TABLIBNAME);
+    wrap_field(lua, "insert", counted_insert);
+    wrap_field(lua, "remove", counted_remove);
+    wrap_field(lua, "move", counted_range);
+    wrap_field(lua, "unpack", counted_range);
+    wrap_field(lua, "concat", counted_list);
+    wrap_field(lua, "sort", counted_list);
+    lua_pop(lua, 1);
+
+    lua_getfield(lua, -1, LUA_UTF8LIBNAME);
+    wrap_field(lua, "len", counted_strings);
+    wrap_field(lua, "offset", counted_strings);
     lua_pop(lua, 1);
 
     lua_getfield(lua, -1, LUA_MATHLIBNAME);
@@ -629,6 +738,20 @@ int call_function(lua_State* lua) {
 /// Arguments of host functions: tables at most this deep and with at most this many entries.
 constexpr int kMaxArgumentDepth = 8;
 constexpr std::size_t kMaxArgumentEntries = 4096;
+/// ... and all arguments of a call together at most this much memory: a table can hold another one, or
+/// a long string, many times over.
+constexpr std::size_t kMaxArgumentBytes = std::size_t{4} << 20U;
+
+/// Counts `bytes` towards the arguments of this call; false with `error` set if there are too many.
+bool room_for(lua_State* lua, std::size_t bytes, std::string& error) {
+    State& state = state_of(lua);
+    if (bytes > kMaxArgumentBytes - state.host_bytes) {
+        error = "too much was given at once";
+        return false;
+    }
+    state.host_bytes += bytes;
+    return true;
+}
 
 /// A script's argument as a Value; false with `error` set for what the game does not take. Raises
 /// no Lua error: strings are read without conversion and tables only walked with lua_next.
@@ -651,6 +774,9 @@ bool read_argument(lua_State* lua, int index, Value& out, std::string& error, in
         case LUA_TSTRING: {
             std::size_t length = 0;
             const char* text = lua_tolstring(lua, index, &length);
+            if (!room_for(lua, length, error)) {
+                return false;
+            }
             out = std::string(text, length);
             return true;
         }
@@ -665,6 +791,9 @@ bool read_argument(lua_State* lua, int index, Value& out, std::string& error, in
         error = "a table nested too deep was given";
         return false;
     }
+    if (!room_for(lua, sizeof(Table), error)) {
+        return false;
+    }
     auto table = std::make_shared<Table>();
     lua_pushnil(lua);
     while (lua_next(lua, index) != 0) {
@@ -675,14 +804,17 @@ bool read_argument(lua_State* lua, int index, Value& out, std::string& error, in
             if (lua_type(lua, -2) == LUA_TSTRING) {
                 std::size_t length = 0;
                 const char* key = lua_tolstring(lua, -2, &length);
-                table->fields.emplace_back(std::string(key, length), std::move(value));
+                if (room_for(lua, sizeof(table->fields[0]) + length, error)) {
+                    table->fields.emplace_back(std::string(key, length), std::move(value));
+                }
             } else if (lua_isinteger(lua, -2) != 0 && lua_tointeger(lua, -2) >= 1 &&
                        lua_tointeger(lua, -2) <= static_cast<lua_Integer>(kMaxArgumentEntries)) {
                 const auto at = static_cast<std::size_t>(lua_tointeger(lua, -2));
-                if (table->items.size() < at) {
-                    table->items.resize(at);
+                const std::size_t more = at - std::min(at, table->items.size());
+                if (room_for(lua, more * sizeof(Value), error)) {
+                    table->items.resize(table->items.size() + more);
+                    table->items[at - 1] = std::move(value);
                 }
-                table->items[at - 1] = std::move(value);
             } else {
                 error = "a table with a key that is no name and no index from 1 was given";
             }
@@ -707,6 +839,7 @@ bool run_host_function(lua_State* lua, State& state, std::size_t index) noexcept
         state.host_args.clear();
         state.host_result = {};
         state.host_error.clear();
+        state.host_bytes = 0;
         const int count = lua_gettop(lua);
         state.host_args.resize(static_cast<std::size_t>(count));
         for (int i = 1; i <= count; ++i) {
@@ -736,6 +869,7 @@ int call_host(lua_State* lua) {
     if (!run_host_function(lua, state, index)) {
         return luaL_error(lua, "%s", state.host_error.c_str());
     }
+    charge(lua, state.host_bytes / ANNOKIT_BYTES_PER_WORK);
     push_value(lua, state.host_result);
     return 1;
 }
@@ -987,7 +1121,9 @@ core::Status protected_call(State& state, lua_CFunction function, void* request,
     lua_sethook(lua, count_instructions, LUA_MASKCOUNT, Sandbox::kInstructionStep);
     lua_pushcfunction(lua, function);
     lua_pushlightuserdata(lua, request);
+    state.charging = true;
     const int status = lua_pcall(lua, 1, results, 0);
+    state.charging = false;
     if (status == LUA_OK) {
         return core::Ok{};
     }
@@ -1026,6 +1162,7 @@ Sandbox::Sandbox(Limits limits) : m_state(std::make_unique<State>()) {
     if (m_state->lua == nullptr) {
         throw std::bad_alloc();
     }
+    *static_cast<annokit_Charge*>(lua_getextraspace(m_state->lua)) = charge;  // before any script
     lua_pushcfunction(m_state->lua, open_libraries);
     if (lua_pcall(m_state->lua, 0, 0, 0) != LUA_OK) {
         throw std::bad_alloc();  // opening the libraries can only fail for lack of memory
