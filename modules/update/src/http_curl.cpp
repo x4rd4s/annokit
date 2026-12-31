@@ -6,6 +6,8 @@
 #include <dlfcn.h>
 #include <mutex>
 
+#include "http_request.hpp"
+
 #include "annokit/update/http.hpp"
 
 namespace annokit::update {
@@ -19,6 +21,11 @@ using core::make_error;
 constexpr int kOptWriteData = 10001;
 constexpr int kOptUrl = 10002;
 constexpr int kOptErrorBuffer = 10010;
+constexpr int kOptPostFields = 10015;
+constexpr int kOptHttpHeader = 10023;
+constexpr int kOptCustomRequest = 10036;
+constexpr int kOptPostFieldSize = 60;
+constexpr int kOptNoProxy = 10177;
 constexpr int kOptWriteFunction = 20011;
 constexpr int kOptUserAgent = 10018;
 constexpr int kOptLowSpeedLimit = 19;
@@ -35,6 +42,7 @@ constexpr int kOptXferInfoFunction = 20219;
 constexpr int kOptProtocolsStr = 10318;
 constexpr int kOptRedirProtocolsStr = 10319;
 constexpr int kInfoResponseCode = 0x200002;
+constexpr long kProtoHttp = 1L << 0;
 constexpr long kProtoHttps = 1L << 1;
 constexpr long kGlobalDefault = 3;
 constexpr int kOk = 0;
@@ -50,6 +58,8 @@ struct Curl {
     void (*easy_cleanup)(void*) = nullptr;
     const char* (*easy_strerror)(int) = nullptr;
     int (*global_init)(long) = nullptr;
+    void* (*slist_append)(void*, const char*) = nullptr;
+    void (*slist_free_all)(void*) = nullptr;
     std::string error;  ///< why it could not be loaded
 };
 
@@ -84,9 +94,11 @@ const Curl& curl() {
         bind(library, "curl_easy_cleanup", c.easy_cleanup);
         bind(library, "curl_easy_strerror", c.easy_strerror);
         bind(library, "curl_global_init", c.global_init);
+        bind(library, "curl_slist_append", c.slist_append);
+        bind(library, "curl_slist_free_all", c.slist_free_all);
         if (c.easy_init == nullptr || c.easy_setopt == nullptr || c.easy_perform == nullptr ||
             c.easy_getinfo == nullptr || c.easy_cleanup == nullptr || c.easy_strerror == nullptr ||
-            c.global_init == nullptr) {
+            c.global_init == nullptr || c.slist_append == nullptr || c.slist_free_all == nullptr) {
             c.error = "libcurl lacks functions it should have";
             c.easy_init = nullptr;
             return c;
@@ -135,14 +147,24 @@ int on_progress(void* user, std::int64_t total, std::int64_t done, std::int64_t,
 
 class CurlClient final : public HttpClient {
 public:
-    core::Result<std::vector<std::uint8_t>> get(const HttpRequest& request) override {
+    core::Result<HttpAnswer> send(const HttpRequest& request) override {
         const Curl& c = curl();
-        if (!request.url.starts_with("https://")) {
-            return make_error(ErrorCode::Unsupported, "http: only https addresses are fetched");
+        if (auto good = detail::check(request); !good) {
+            return good.error();
         }
         void* easy = c.easy_init();
         if (easy == nullptr) {
             return make_error(ErrorCode::PlatformError, "http: libcurl could not start a transfer");
+        }
+        void* headers = nullptr;
+        for (const std::string& header : request.headers) {
+            void* longer = c.slist_append(headers, header.c_str());
+            if (longer == nullptr) {
+                c.slist_free_all(headers);
+                c.easy_cleanup(easy);
+                return make_error(ErrorCode::PlatformError, "http: libcurl is out of memory");
+            }
+            headers = longer;
         }
         Transfer t;
         t.request = &request;
@@ -155,14 +177,28 @@ public:
         c.easy_setopt(easy, kOptXferInfoFunction, &on_progress);
         c.easy_setopt(easy, kOptXferInfoData, static_cast<void*>(&t));
         c.easy_setopt(easy, kOptNoProgress, 0L);
-        c.easy_setopt(easy, kOptFollowLocation, 1L);
+        c.easy_setopt(easy, kOptFollowLocation, detail::follows_redirects(request) ? 1L : 0L);
+        if (headers != nullptr) {
+            c.easy_setopt(easy, kOptHttpHeader, headers);
+        }
+        if (!request.body.empty()) {
+            c.easy_setopt(easy, kOptPostFieldSize, static_cast<long>(request.body.size()));
+            c.easy_setopt(easy, kOptPostFields, request.body.c_str());
+        }
+        if (request.method != "GET") {
+            c.easy_setopt(easy, kOptCustomRequest, request.method.c_str());
+        }
+        const bool here = detail::this_computer(request.url);
+        if (here) {
+            c.easy_setopt(easy, kOptNoProxy, "*");
+        }
         c.easy_setopt(easy, kOptMaxRedirs, 8L);
         c.easy_setopt(easy, kOptNoSignal, 1L);  // a worker thread: no SIGALRM for name lookups
         c.easy_setopt(easy, kOptConnectTimeout, static_cast<long>(request.connect_timeout.count()));
         c.easy_setopt(easy, kOptLowSpeedLimit, 1024L);
         c.easy_setopt(easy, kOptLowSpeedTime, static_cast<long>(request.stall_timeout.count()));
-        if (c.easy_setopt(easy, kOptProtocolsStr, "https") != kOk) {
-            c.easy_setopt(easy, kOptProtocols, kProtoHttps);
+        if (c.easy_setopt(easy, kOptProtocolsStr, here ? "http" : "https") != kOk) {
+            c.easy_setopt(easy, kOptProtocols, here ? kProtoHttp : kProtoHttps);
         }
         if (c.easy_setopt(easy, kOptRedirProtocolsStr, "https") != kOk) {
             c.easy_setopt(easy, kOptRedirProtocols, kProtoHttps);
@@ -171,6 +207,7 @@ public:
         long status = 0;
         c.easy_getinfo(easy, kInfoResponseCode, &status);
         c.easy_cleanup(easy);
+        c.slist_free_all(headers);
         if (t.cancelled) {
             return make_error(ErrorCode::Cancelled, "http: cancelled");
         }
@@ -184,11 +221,7 @@ public:
                 code == kAbortedByCallback || code == kWriteError ? ErrorCode::Cancelled : ErrorCode::IoError,
                 "http: " + request.url + ": " + why);
         }
-        if (status != 200) {
-            return make_error(status == 404 ? ErrorCode::NotFound : ErrorCode::IoError,
-                              "http: " + request.url + ": the server answered " + std::to_string(status));
-        }
-        return std::move(t.body);
+        return HttpAnswer{static_cast<int>(status), std::move(t.body)};
     }
 };
 
