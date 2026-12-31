@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Updates of a program from its releases: versions, signed manifests (Ed25519 through Monocypher),
-# release packages (zip, tar.gz), HTTPS downloads through the system (WinHTTP, libcurl loaded at run
+# release packages (zip, tar.gz), HTTPS requests through the system (WinHTTP, libcurl loaded at run
 # time), putting the new files in place with the previous version kept, and the restart.
 
 add_library(annokit_update
     src/archive.cpp
+    src/http.cpp
     src/install.cpp
     src/manifest.cpp
     src/process.cpp

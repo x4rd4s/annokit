@@ -17,6 +17,8 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include "http_request.hpp"
+
 namespace annokit::update {
 
 namespace {
@@ -57,26 +59,29 @@ core::Error failed(const std::string& url, const char* step) {
 }
 
 /// The whole transfer; blocks up to the request's timeouts.
-core::Result<std::vector<std::uint8_t>> transfer(const HttpRequest& request) {
-    if (!request.url.starts_with("https://")) {
-        return make_error(ErrorCode::Unsupported, "http: only https addresses are fetched");
+core::Result<HttpAnswer> transfer(const HttpRequest& request) {
+    if (auto good = detail::check(request); !good) {
+        return good.error();
     }
+    const bool here = detail::this_computer(request.url);
     const std::wstring url = wide(request.url);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof(parts);
     parts.dwHostNameLength = static_cast<DWORD>(-1);
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
     parts.dwExtraInfoLength = static_cast<DWORD>(-1);
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) {
-        return make_error(ErrorCode::InvalidFormat, "http: " + request.url + " is not an https address");
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) ||
+        parts.nScheme != (here ? INTERNET_SCHEME_HTTP : INTERNET_SCHEME_HTTPS)) {
+        return make_error(ErrorCode::InvalidFormat, "http: " + request.url + " is not a valid address");
     }
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
     std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
     path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
 
-    Handle session(WinHttpOpen(wide(request.user_agent).c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    Handle session(WinHttpOpen(wide(request.user_agent).c_str(),
+                               here ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (session.h == nullptr) {
+    if (session.h == nullptr && !here) {
         // Before Windows 8.1 there is no automatic proxy: the default one.
         session.h = WinHttpOpen(wide(request.user_agent).c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -95,19 +100,29 @@ core::Result<std::vector<std::uint8_t>> transfer(const HttpRequest& request) {
         protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;  // TLS 1.3 needs Windows 11
         WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
     }
-    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    DWORD redirects = detail::follows_redirects(request) ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                                                         : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(session.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
 
     Handle connection(WinHttpConnect(session.h, host.c_str(), parts.nPort, 0));
     if (connection.h == nullptr) {
         return failed(request.url, "WinHttpConnect");
     }
-    Handle req(WinHttpOpenRequest(connection.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                  WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+    Handle req(WinHttpOpenRequest(connection.h, wide(request.method).c_str(), path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, here ? 0 : WINHTTP_FLAG_SECURE));
     if (req.h == nullptr) {
         return failed(request.url, "WinHttpOpenRequest");
     }
-    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    for (const std::string& header : request.headers) {
+        if (!WinHttpAddRequestHeaders(req.h, wide(header).c_str(), static_cast<DWORD>(-1),
+                                      WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+            return failed(request.url, "adding a header");
+        }
+    }
+    std::string sent = request.body;  // WinHTTP wants it writable
+    const auto length = static_cast<DWORD>(sent.size());
+    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            sent.empty() ? WINHTTP_NO_REQUEST_DATA : sent.data(), length, length, 0)) {
         return failed(request.url, "sending the request");
     }
     if (!WinHttpReceiveResponse(req.h, nullptr)) {
@@ -118,10 +133,6 @@ core::Result<std::vector<std::uint8_t>> transfer(const HttpRequest& request) {
     if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                              &status, &size, WINHTTP_NO_HEADER_INDEX)) {
         return failed(request.url, "reading the answer");
-    }
-    if (status != 200) {
-        return make_error(status == 404 ? ErrorCode::NotFound : ErrorCode::IoError,
-                          "http: " + request.url + ": the server answered " + std::to_string(status));
     }
     std::uint64_t total = 0;
     wchar_t length_text[32] = {};
@@ -162,14 +173,14 @@ core::Result<std::vector<std::uint8_t>> transfer(const HttpRequest& request) {
     if (request.progress) {
         request.progress(body.size(), total);
     }
-    return body;
+    return HttpAnswer{static_cast<int>(status), std::move(body)};
 }
 
 /// A transfer on a thread of its own, which nobody may still be waiting for.
 struct Running {
     std::mutex mutex;
     std::condition_variable ended;
-    std::optional<core::Result<std::vector<std::uint8_t>>> result;  ///< guarded by mutex
+    std::optional<core::Result<HttpAnswer>> result;  ///< guarded by mutex
     std::atomic<std::uint64_t> done{0};
     std::atomic<std::uint64_t> total{0};
     std::atomic<bool> cancelled{false};
@@ -177,7 +188,7 @@ struct Running {
 
 class WinHttpClient final : public HttpClient {
 public:
-    core::Result<std::vector<std::uint8_t>> get(const HttpRequest& request) override {
+    core::Result<HttpAnswer> send(const HttpRequest& request) override {
         if (!request.progress) {
             return transfer(request);
         }
@@ -191,7 +202,7 @@ public:
             return !running->cancelled;
         };
         std::thread([running, own = std::move(own)] {
-            std::optional<core::Result<std::vector<std::uint8_t>>> result;
+            std::optional<core::Result<HttpAnswer>> result;
             try {
                 result.emplace(transfer(own));
             } catch (const std::exception& e) {

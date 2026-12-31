@@ -6,6 +6,7 @@ add_executable(annokit_tests
     unit/test_core.cpp
     unit/test_data_file_write.cpp
     unit/test_enet.cpp
+    unit/test_http.cpp
     unit/test_loopback.cpp
     unit/test_random.cpp
     unit/test_relay.cpp
@@ -17,7 +18,8 @@ add_executable(annokit_tests
     unit/test_webm.cpp
     unit/test_zip_archive.cpp
 )
-target_link_libraries(annokit_tests PRIVATE annokit::core annokit::audio annokit::video annokit::net annokit::script annokit::update)
+target_link_libraries(annokit_tests PRIVATE annokit::core annokit::audio annokit::video annokit::net annokit::script annokit::update
+                      annokit_enet)
 # The Bink tests reach the decoder's internal headers.
 target_include_directories(annokit_tests PRIVATE "${PROJECT_SOURCE_DIR}/modules/video/src")
 target_compile_definitions(annokit_tests PRIVATE ANNOKIT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
